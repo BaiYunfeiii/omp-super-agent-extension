@@ -1,10 +1,13 @@
 import { Database } from "bun:sqlite";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import {hydrate,initWorkflow,workflow,controlledWrite,interrupt,pending} from "./workflow.mjs";
 import {deliver,prepareTicket} from "./delivery.mjs";
-import {isGit,verifyWorkspace} from "./workspace.mjs";
+import {captureDelivery,isGit,verifyWorkspace} from "./workspace.mjs";
+import {initPolicy,resolvePolicy} from "./policy.mjs";
+import {effectivePolicy,preferences,userName} from "./preferences.mjs";
+import {initListener,listenerCommand,onTicketChange} from "./listener.mjs";
 import {previewHandoff,handoffProof,approveHandoff,bindCandidate,finishHandoff,reconcile,checkHistory,checkCandidate,inspectUnknown} from "./recovery.mjs";
 import { alive, checkDir, dataHome, directory, identity, inside, local, now, requireThat as must, text } from "./common.mjs";
 
@@ -12,8 +15,9 @@ export function openStore(home=dataHome()) {
   mkdirSync(home,{recursive:true,mode:0o700});
   home=directory(home);
   const db=new Database(join(home,"osa.sqlite"),{create:true,strict:true});
-  db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+  db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=DELETE; PRAGMA synchronous=FULL;
     CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY,root TEXT NOT NULL,identity TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS project_settings(name TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sequence(n INTEGER PRIMARY KEY AUTOINCREMENT);
     CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY,token TEXT UNIQUE,dir TEXT,identity TEXT,
@@ -21,7 +25,9 @@ export function openStore(home=dataHome()) {
     CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY,id TEXT,time TEXT,action TEXT,detail TEXT);
     CREATE INDEX IF NOT EXISTS by_ticket ON history(id,seq);`);
   initWorkflow(db);
-  const effective=t=>({writable:true,notify:"important",acceptance:"manual",reply:"local"});
+  initPolicy(db);
+  initListener(db);
+  const effective=t=>effectivePolicy(db,t);
   const get=id=>{
     const row=db.query("SELECT data FROM tickets WHERE id=?").get(text(id,"工单 ID"));
     must(row,"找不到工单 "+id);
@@ -29,6 +35,7 @@ export function openStore(home=dataHome()) {
   };
   const all=()=>db.query("SELECT data FROM tickets ORDER BY rowid DESC").all().map(r=>JSON.parse(r.data));
   const owner=id=>db.query("SELECT * FROM owners WHERE id=?").get(id);
+  const settings=name=>JSON.parse(db.query("SELECT value FROM project_settings WHERE name=?").get(name)?.value ?? "{}");
   const log=(id,action,detail={})=>db.query("INSERT INTO history(id,time,action,detail) VALUES (?,?,?,?)")
     .run(id,now(),action,JSON.stringify(detail));
   function save(t,action,detail={}) {
@@ -39,6 +46,7 @@ export function openStore(home=dataHome()) {
       .run(JSON.stringify(t),t.id,previous).changes;
     must(n===1,"工单已变化，请刷新后重试");
     log(t.id,action,{rev:t.rev,...detail});
+    onTicketChange(api,t,action,detail);
     return t;
   }
   function view(t) {
@@ -51,10 +59,10 @@ export function openStore(home=dataHome()) {
     }
     const hint=presence==="unknown" ? "占用不明，核对终端和残留写者后再接管" :
       presence==="stopping" ? "停止中，请退出原终端并核对写者" :
-      o ? "回到原 Worker 终端" : t.phase==="stopped" ? "已停止" :
+      o ? "回到原 Worker 终端" : ["stopped","accepted"].includes(t.phase) ? "请查看历史，继续需明确 reopen" :
       t.handoff?.candidate ? "候选待核对，退出后用 reconcile 核对" :
       !t.handoff && t.session && !existsSync(t.session.file || "") ? "会话文件缺失，先核对再接续" : "osa worker "+t.id;
-    return {...hydrate(t),pending:pending(db,t.id),presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
+    return {...hydrate(t),effective:effective(t),pending:pending(db,t.id),presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
       owner:o ? {pid:o.pid,launcher:o.launcher,state:o.state,seen:o.seen}:null,hint};
   }
   function create(p) {
@@ -64,14 +72,17 @@ export function openStore(home=dataHome()) {
     const dir=directory(p.dir ? resolve(pr.root,p.dir) : pr.root);
     must(inside(pr.root,dir),"目录必须属于已登记项目");
     const id="T"+db.query("INSERT INTO sequence DEFAULT VALUES RETURNING n").get().n;
-    const mode=p.mode ?? (p.dir || !isGit(dir) ? "existing" : "worktree");
+    const user=userName(),policy=resolvePolicy(db,{id,project,user});
+    const preferred={current:"existing",readonly:"existing",worktree:"worktree",research:"research"}[policy.values.workspace];
+    const mode=p.mode ?? preferred ?? (p.dir || !isGit(dir) ? "existing" : "worktree");
     must(["existing","worktree","research"].includes(mode),"无效工作目录策略");
-    const t={id,project,user:process.env.OSA_USER || "default",root:pr.root,dir,dirIdentity:identity(dir),
-      plan:{root:dir,mode,base:p.base,branchPrefix:p.branchPrefix},investigation:p.investigation===true,
+    const config=settings(project);
+    const t={id,project,user,policy,root:pr.root,dir,dirIdentity:identity(dir),guide:config.guide,
+      plan:{root:dir,mode,base:p.base??config.base,branchPrefix:p.branchPrefix??config.branchPrefix},investigation:p.investigation===true,
       goal:text(p.goal,"目标"),mandate:text(p.mandate || "只读调查","授权"),writable:false,
       revision:1,rev:1,phase:"open",session:null,assignments:[],created:now(),updated:now()};
     db.query("INSERT INTO tickets VALUES (?,?)").run(id,JSON.stringify(t));
-    log(id,"create",{goal:t.goal,mandate:t.mandate,dir});
+    log(id,"create",{goal:t.goal,mandate:t.mandate,dir,policy});
     return t;
   }
   function verify(t,a) {
@@ -83,6 +94,10 @@ export function openStore(home=dataHome()) {
   }
   function dispatch(op,p,a) {
     const human=a.kind==="local";
+    if(op.startsWith("policy.") || op.startsWith("listener.")) {
+      must(human && !a.binding && a.source!=="model","仅本机操作者可管理策略和连接");
+      return op.startsWith("policy.") ? preferences(api,op,p) : listenerCommand(api,op,p);
+    }
     if(op==="project") {
       must(human,"仅本机操作者可登记项目");
       const name=text(p.name,"项目名",80), root=directory(p.root);
@@ -92,7 +107,20 @@ export function openStore(home=dataHome()) {
       must(pr.root===root && pr.identity===identity(root),"同名项目已指向其他目录");
       return pr;
     }
-    if(op==="projects" && human) return db.query("SELECT * FROM projects ORDER BY name").all();
+    if(op==="project.settings" && human && !a.binding) {
+      const name=text(p.project,"项目名");
+      must(db.query("SELECT 1 FROM projects WHERE name=?").get(name),"项目未登记");
+      must(Object.keys(p).every(k=>["project","guide","base","branchPrefix"].includes(k)),"仅支持 guide、base、branchPrefix");
+      const next=settings(name);
+      for(const k of ["guide","base","branchPrefix"]) {
+        if(p[k]===null) delete next[k];
+        else if(p[k]!==undefined) next[k]=text(p[k],k);
+      }
+      db.query("INSERT OR REPLACE INTO project_settings VALUES (?,?)").run(name,JSON.stringify(next));
+      return {project:name,settings:next,applies:"future tickets"};
+    }
+    if(op==="projects" && human) return db.query("SELECT * FROM projects ORDER BY name").all()
+      .map(pr=>({...pr,settings:settings(pr.name),policy:resolvePolicy(db,{project:pr.name,user:userName()}).values}));
     if(op==="create" && human) return view(create(p));
     if(op==="list" && human) return all().map(view);
     const t=get(p.id);
@@ -172,7 +200,55 @@ export function openStore(home=dataHome()) {
     return workflow(api,op,p,a,t);
   }
   const transact=db.transaction(dispatch).immediate;
+  function suspendSource(id,source) {
+    const t=get(id);
+    if(["accepted","stopped"].includes(t.phase)) return;
+    t.revision++; t.writable=false; t.files=[];
+    t.phase="paused";t.delivery=null;
+    interrupt(db,t,"来源 "+source+" 的准入收紧，请重新核对");
+    save(t,"source-restricted",{source});
+  }
+  function queueRequest(id,source,event) {
+    return run("run",{id},{kind:"local",actor:"accepted-request",source,event});
+  }
+  function checkSend(p) {
+    const result=transact("listener.check",p,local);
+    if(!result.allowed) return result;
+    const row=db.query("SELECT id,message FROM outbound WHERE op=?").get(p.operationId);
+    const m=JSON.parse(row.message);
+    if(m.version!=null) {
+      const t=get(row.id);
+      let valid=false;
+      try {valid=captureDelivery(t.workspace,t.delivery.files).digest===m.digest;} catch {}
+      if(!valid) {
+        return db.transaction(()=>{
+          const latest=get(row.id);
+          if(latest.delivery?.version===m.version) {
+            latest.delivery=null;
+            if(!["accepted","stopped"].includes(latest.phase)) latest.phase="paused";
+            latest.reason="外发前成果已变化或无法核对。已结束的工单须明确 reopen，再重新报告";
+            save(latest,"invalidate",{version:m.version,reason:latest.reason});
+          }
+          return {allowed:false,status:"check",reason:"交付证据变化，禁止发送"};
+        }).immediate();
+      }
+    }
+    return transact("listener.check",p,local);
+  }
   function run(op,p={},a=local) {
+    if(op==="transcript" && a.kind==="local" && !a.binding) {
+      const t=get(p.id);
+      must(t.session,"工单还没有会话");
+      const file=t.session.file;
+      must(file && existsSync(file),"原会话文件缺失，请查看 history");
+      const messages=readFileSync(file,"utf8").split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line))
+        .filter(e=>["user","assistant"].includes(e.message?.role))
+        .map(({message:m})=>({role:m.role,text:typeof m.content==="string"?m.content:
+          (m.content??[]).filter(c=>c.type==="text").map(c=>c.text).join("\n")}))
+        .filter(m=>m.text);
+      return {id:t.id,session:t.session.id,messages:messages.slice(-30)};
+    }
+    if(op==="listener.check" && a.kind==="local" && !a.binding) return checkSend(p);
     if(op==="inspect" && a.kind==="local" && !a.binding) return inspectUnknown(api,p.id);
     if(op==="checkCandidate" && a.kind==="worker") return checkCandidate(api,p.id,a);
     if(op==="prepare" && a.kind==="local" && !a.binding) return view(prepareTicket(api,p.id));
@@ -194,6 +270,6 @@ export function openStore(home=dataHome()) {
     }
     return transact(op,p,a);
   }
-  const api={db,home,run,get,all,create,save,log,owner,verify,view,effective,close:()=>db.close()};
+  const api={db,home,run,get,all,create,save,log,owner,verify,view,effective,suspendSource,queueRequest,close:()=>db.close()};
   return api;
 }

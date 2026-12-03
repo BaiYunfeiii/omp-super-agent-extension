@@ -64,14 +64,20 @@ async function exercise() {
   let requests=0;
   const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req) {
     if (!req.url.endsWith("/chat/completions")) return new Response(null,{status:404});
-    await req.json();
+    const {messages,tools}=await req.json();
+    const last=messages.at(-1);
+    const route=last.role==="user" && JSON.stringify(last.content).includes("ROUTE_FIXTURE") &&
+      tools?.some(t=>t.function?.name==="osa_route");
+    const delta=route ? {tool_calls:[{index:0,id:"route1",type:"function",function:{
+      name:"osa_route",arguments:JSON.stringify({action:"create",text:JSON.stringify({project:"alpha",goal:"Independent review"})}),
+    }}]} : {content:"M1_MODEL_OK"};
     requests++;
     const part=(delta,finish_reason=null)=>"data: "+JSON.stringify({
       id:"fixture",object:"chat.completion.chunk",created:1,model:"local",
       choices:[{index:0,delta,finish_reason}],
     })+"\n\n";
-    return new Response(part({role:"assistant"})+part({content:"M1_MODEL_OK"})+
-      part({},"stop")+"data: [DONE]\n\n",{headers:{"Content-Type":"text/event-stream"}});
+    return new Response(part({role:"assistant"})+part(delta)+
+      part({},route?"tool_calls":"stop")+"data: [DONE]\n\n",{headers:{"Content-Type":"text/event-stream"}});
   }});
   const terminals=[];
   try {
@@ -124,6 +130,10 @@ async function exercise() {
     await ordinary.wait("先输入 /osa router");
     ordinary.send("/osa router");
     await ordinary.wait("Router");
+    ordinary.send("/new");
+    await sleep(1200);
+    ordinary.send("/osa list");
+    await ordinary.wait("先输入 /osa router");
     await ordinary.quit();
     console.log("PASS ordinary session requires explicit Router opt-in");
     const router=open("router");
@@ -141,6 +151,11 @@ async function exercise() {
     a.send("Hello from M1.");
     await a.wait("M1_MODEL_OK");
     await a.wait("durable file",()=>existsSync(first.session.file));
+    a.send("/new");
+    await a.wait("此终端绑定");
+    a.send("/osa show T1");
+    await a.wait(first.session.id);
+    console.log("PASS ordinary session switch clears opt-in; dedicated Worker refuses switch and stays bound");
     b.send("/osa show T2");
     await b.wait(second.session.id);
     console.log("PASS both Workers answer after Router exits");
@@ -173,6 +188,13 @@ async function exercise() {
       await resumed.quit();
       console.log("PASS exact T1 session and transcript resumed");
     }
+    next.send("ROUTE_FIXTURE: open an independent read-only review in alpha");
+    await next.wait("M1_MODEL_OK");
+    const routed=show("T3");
+    assert.equal(routed.goal,"Independent review");
+    assert.equal(routed.project,"alpha");
+    assert.equal(routed.writable,false);
+    console.log("PASS Router model tool creates a read-only ticket in the named project");
     await next.quit();
     assert.ok(requests>0);
   } finally {

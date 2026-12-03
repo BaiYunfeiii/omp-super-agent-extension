@@ -58,6 +58,7 @@ export function fileTarget(t,name,home) {
 const hashFile=path=>existsSync(path) ? digest(readFileSync(path)) : null;
 export function canWrite(api,t,name) {
   const target=fileTarget(t,name,api.home);
+  must(api.effective(t).autonomy!=="plan" || t.planApproved,"需要先审核方案并明确批准");
   must(api.effective(t).writable && t.writable && t.files.includes(target.name),"没有该文件的写入授权");
   must(t.phase==="working" && !t.question && !t.delivery,"等待、暂停或评审期间不可写");
   return target;
@@ -115,18 +116,30 @@ export function workflow(api,op,p,a,t) {
   const store=(name,extra={})=>view(save(t,name,detail(extra)));
   if(op==="restrict" && human) {
     t.writable=false;t.files=[];t.revision++;
-    if(!["waiting","stopped","accepted"].includes(t.phase)) t.phase="paused";
+    if(!["waiting","review","stopped","accepted"].includes(t.phase)) t.phase="paused";
     interrupt(db,t,"写入授权已撤销，请核对后明确继续");
     return store("restrict");
   }
   if(op==="reopen" && a.kind==="local") {
     must(["accepted","stopped"].includes(t.phase),"只有已结束工单需要重开");
-    t.revision++;t.delivery=null;t.writable=false;t.files=[];
+    t.revision++;t.delivery=null;t.writable=false;t.files=[];t.planApproved=false;
+    if(t.question) t.question={id:"Q"+(t.rev+1),text:t.question.text,number:0};
     t.phase=pending(db,t.id).length?"check":t.question?"waiting":"paused";
     t.reason="已重开，请核对后明确继续";
     return store("reopen");
   }
+  if(op==="feedback" && human && t.phase==="accepted") {
+    const entry=detail({id:randomUUID(),text:text(p.text,"反馈"),at:now()});
+    t.feedback.push(entry);t.delivery=null;
+    t.reason="验收后收到新反馈。历史验收保留，已撤下当前交付。继续工作请明确 reopen";
+    return store("feedback",entry);
+  }
   notStopped();
+  if(op==="approve-plan" && a.kind==="local") {
+    must(p.rev===t.rev && t.checkpoint,"请先查看最新方案和工单版本");
+    t.planApproved=true;
+    return store("plan-approved",{rev:p.rev,checkpoint:t.checkpoint});
+  }
   if(op==="grant" && a.kind==="local") {
     must(!t.handoff,"接续期间不能扩大写入权限");
     must(api.effective(t).writable,"当前策略禁止写入");
@@ -137,11 +150,13 @@ export function workflow(api,op,p,a,t) {
     return store("grant",{file});
   }
   if(op==="pause" && human) {
+    t.delivery=null;
     t.phase="paused";t.revision++;
     interrupt(db,t,"用户暂停");
     return store("pause");
   }
   if(op==="feedback" && human) {
+    t.planApproved=false;
     const entry=detail({id:randomUUID(),text:text(p.text,"反馈"),at:now()});
     t.feedback.push(entry);
     if(t.delivery) {t.delivery=null;t.phase="paused";t.reason="收到返工意见，请明确继续";}
@@ -177,7 +192,10 @@ export function workflow(api,op,p,a,t) {
     must(t.phase!=="review","先验收或反馈返工");
     must(!pending(db,t.id).length,"已有待办或未知结果，请先核对");
     t.reason=null;
-    if(t.question) {t.phase="waiting";return store("resume-wait");}
+    if(t.question) {
+      if(t.phase!=="waiting") t.question={id:"Q"+(t.rev+1),text:t.question.text,number:0};
+      t.phase="waiting";return store("resume-wait");
+    }
     t.phase="working";enqueue(db,t,"explicit");
     return store("run");
   }
@@ -191,11 +209,12 @@ export function workflow(api,op,p,a,t) {
       return null;
     }
     db.query("UPDATE actions SET state='running',owner=? WHERE action=?").run(a.token,job.action);
-    return {action:job.action,id:t.id,goal:t.goal,mandate:t.mandate,decisions:t.decisions,
-      reason:job.detail,
+    return {action:job.action,id:t.id,goal:t.goal,mandate:t.mandate,guide:t.guide,decisions:t.decisions,
+      reason:job.detail,planApproved:!!t.planApproved,
       feedback:t.feedback,files:t.writable && api.effective(t).writable?t.files:[],policy:api.effective(t),checkpoint:t.checkpoint};
   }
   if(op==="progress" && a.kind==="worker") {
+    t.planApproved=false;
     t.checkpoint=text(p.text,"进度");
     return store("progress",{text:t.checkpoint});
   }

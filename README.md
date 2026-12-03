@@ -1,14 +1,21 @@
 # OMP Super Agent Extension
 
-让一个人可以同时带着几张工单工作。你可以让 Router 统一协调，也可以直接进入某个 Worker，讨论方案、改变要求、验收结果。关闭终端后，下一次仍能找到原工单。
+用原生 OMP 终端协调多张长期工单。Router 统一查看任务，每个 Worker 独立对话和恢复。你可以直接给 Worker 答复、要求返工并验收指定版本。
 
-**当前阶段 M3 · 恢复与交付。** 先读[运行环境](docs/runtime.md)。本仓库使用 `main` 主干。下方 PoC 命令仅用于复查实验。
+**本地 MVP 0.4.0 · M1–M4 已实现，等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到公共仓库或包注册表。
+
+## 先体验，再接入真实项目
+
+1. [亲手验收，约 15 分钟](demo/README.md)。在仓库根目录用 PowerShell 7 运行 `.\demo\start.ps1 new -Run morning`。示例使用独立配置和本地脚本模型。可选[离线消息旅程](demo/channels.md)。
+2. [核对整体验收结果](docs/releases/m4/README.md)和[可复跑证据](docs/releases/m4/verification.md)。模型能力、真实平台认证和外发由使用环境另行验证。
+3. [准备运行环境](docs/runtime.md)，再按[使用手册](docs/usage.md)登记可信项目。真实模型可能产生费用。
 
 ## 迭代验收
 
 - [M1 · 本地双工单](docs/releases/m1/README.md)
 - [M2 · 决策与实施](docs/releases/m2/README.md)
 - [M3 · 恢复与交付](docs/releases/m3/README.md)
+- [M4 · 分层偏好、Listener 和统一回归](docs/releases/m4/README.md)
 
 ## 阅读入口
 
@@ -28,9 +35,3 @@
 - [PoC 003 · 人工决策、权限与验收](docs/poc/003-human-decisions/README.md) 覆盖多入口竞争答复、同一回合收紧写入权限与交付版本变化。
 - [PoC 002 · 并发接管与故障接续](docs/poc/002-worker-recovery/README.md) 覆盖目录竞争、残留写者、损坏会话接续与临时助手重派。
 - [PoC 001 · 独立持久 Worker](docs/poc/001-persistent-workers/README.md) 包含双评审、实测结果、复跑入口和未决问题。
-
-## 从本地开始
-
-第一阶段的目标是用同一份扩展管理两张本地工单。即使关闭原 Router，用户仍可进入独立的 Worker 终端，并在另一条 Router 会话中找回工单、绑定和阻塞原因。无需连接 IM 或看板。
-
-后续阶段逐步开放授权内写入、故障接续、按版本验收和外部消息接口。不同项目可以分别约定交付本地差异或按授权创建草稿 MR。
