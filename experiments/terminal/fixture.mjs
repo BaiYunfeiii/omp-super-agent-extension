@@ -16,7 +16,7 @@ export async function withTerminals(script, setup, test) {
       OMP_FIXTURE_ROOT: root, HOME: root, USERPROFILE: root, APPDATA: root, LOCALAPPDATA: root,
       PI_CODING_AGENT_DIR: join(root, "agent"), OMP_DAEMON_DIR: join(root, "daemon"),
       OMP_DAEMON_IDLE_EXIT_GRACE_MS: "250", PI_NOTIFICATIONS: "off",
-      HTTP_PROXY: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1",
+      HTTP_PROXY: "http://127.0.0.1:1", HTTPS_PROXY: "http://127.0.0.1:1", NO_PROXY: "127.0.0.1",
       TERM: "xterm-256color", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: join(root, "no-git-config"),
     });
     try {
@@ -35,42 +35,58 @@ export async function withTerminals(script, setup, test) {
     const cli = join(pkg, "pi-coding-agent/dist/cli.js");
     const agent = process.env.PI_CODING_AGENT_DIR;
     mkdirSync(agent);
+    const options = await setup(root);
+    const {extension, origin, dispose} = typeof options === "string" ? {extension:options} : options;
+    if (origin) assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
     writeFileSync(join(agent, "config.yml"), JSON.stringify({
       startup: { setupWizard: false, checkUpdate: false }, update: { auto: false }, task: { crossInstance: false },
+      composer: { predictions: false },
     }));
     writeFileSync(join(agent, "models.yml"), JSON.stringify({ providers: {
-      fixture: { api: "openai-completions", baseUrl: "http://127.0.0.1:1/v1", apiKey: "local",
+      fixture: { api: "openai-completions", baseUrl: (origin ?? "http://127.0.0.1:1") + "/v1", apiKey: "local",
         models: [{ id: "unused", name: "Unused", reasoning: false, input: ["text"], contextWindow: 64000, maxTokens: 2048 }] },
     }}));
     const guard = join(root, "offline.ts");
-    writeFileSync(guard, 'globalThis.fetch = async () => { throw Error("network disabled in terminal fixture"); };');
-    const extension = setup(root);
+    writeFileSync(guard, `
+      const send = globalThis.fetch;
+      globalThis.fetch = (input, init) => {
+        if (new URL(input.url ?? input).origin !== ${JSON.stringify(origin)})
+          throw Error("network disabled outside the terminal fixture");
+        return send(input, init);
+      };`);
     const terminals = [];
-    async function open(name) {
+    async function open(name, resume) {
       const cwd = join(root, name);
-      mkdirSync(cwd);
+      mkdirSync(cwd, {recursive:true});
+      const ready = join(cwd,"ready");
+      const previous = existsSync(ready) ? readFileSync(ready,"utf8") : undefined;
       const tty = new PtySession();
       let tail = "", ended;
       const exit = tty.startArgv({ application: process.execPath, cwd, cols: 110, rows: 36, timeoutMs: 90000,
-        args: ["--preload", guard, cli, "--offline", "--no-title", "--no-skills", "--no-rules",
-          "--no-context-files", "--no-lsp", "--model", "fixture/unused", "--extension", extension],
+        args: ["--preload", guard, cli, ...(origin ? ["--tools","write"] : ["--offline"]),
+          "--no-title", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp",
+          "--model", "fixture/unused", "--extension", extension, ...(resume ? ["--resume",resume] : [])],
       }, (error, text) => { tail = (tail + (error || text)).slice(-2000); }).then(r => ended = r);
       terminals.push({ tty, exit });
       async function mark(key) {
         const file = join(cwd, key);
-        for (let i = 0; i < 300 && !existsSync(file); i++) {
+        for (let i = 0; i < 300; i++) {
+          const text = existsSync(file) && readFileSync(file,"utf8");
+          if (text && (key !== "ready" || text !== previous)) {
+            const value = JSON.parse(text);
+            assert.ok(value.tty && value.ui && value.id);
+            return value;
+          }
           if (ended) break;
           await Bun.sleep(100);
         }
-        if (!existsSync(file)) throw Error(name + " missing " + key + " " + JSON.stringify({ended,tail}));
-        const value = JSON.parse(readFileSync(file, "utf8"));
-        assert.ok(value.tty && value.ui && value.id);
-        return value;
+        throw Error(name + " missing " + key + " " + JSON.stringify({ended,tail}));
       }
       const initial = await mark("ready");
+      if (resume) assert.equal(initial.id,resume,"unexpected session fork");
       await Bun.sleep(600);
       return {
-        initial, mark, write: text => tty.write(text + "\r"),
+        initial, mark, tail: () => tail, write: text => tty.write(text + "\r"),
         async close() {
           tty.write("/quit\r");
           const result = await exit;
@@ -89,6 +105,7 @@ export async function withTerminals(script, setup, test) {
     } finally {
       for (const {tty} of terminals) if (tty.pid()) tty.kill();
       await Promise.allSettled(terminals.map(t => t.exit));
+      await dispose?.();
     }
   }
 }

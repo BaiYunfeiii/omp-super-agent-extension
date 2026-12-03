@@ -112,4 +112,6 @@ Listener 是普通程序。平台依赖、身份识别和补读独立演进，OM
 
 ## 5. 证据和未决问题
 
-[PoC 001](poc/001-persistent-workers/README.md)记录了独立终端和消息投递的早期证据。[PoC 002](poc/002-worker-recovery/README.md)给出了 D07 的反例和接续实验。[PoC 003](poc/003-human-decisions/README.md)验证了 D08 的部分行为。通过条件见[长期验收场景](verification.md)，各轮进度由[项目首页](../README.md)进入。
+[PoC 001](poc/001-persistent-workers/README.md)记录了独立终端和消息投递的早期证据。[PoC 002](poc/002-worker-recovery/README.md)给出了 D07 的反例和接续实验。[PoC 003](poc/003-human-decisions/README.md)验证了 D08 的部分行为。[PoC 004](poc/004-workflow/README.md)将显式答复、恢复、权限复核、写入和验收串成一条单工单路径。
+
+下一步按[本地 MVP](mvp.md)将这些行为接入同一个可安装版本。仍需验证多工单隔离、真实项目权限、用户处理未知结果和外部消息接入。通过条件见[长期验收场景](verification.md)。
