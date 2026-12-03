@@ -17,6 +17,7 @@
 
 ## 技术验证记录
 
+- [PoC 003 · 人工决策、权限与验收](docs/poc/003-human-decisions/README.md) 覆盖多入口竞争答复、同一回合收紧写入权限与交付版本变化。
 - [PoC 002 · 并发接管与故障接续](docs/poc/002-worker-recovery/README.md) 覆盖目录竞争、残留写者、损坏会话接续与临时助手重派。
 - [PoC 001 · 独立持久 Worker](docs/poc/001-persistent-workers/README.md) 包含双评审、实测结果、复跑入口和未决问题。
 

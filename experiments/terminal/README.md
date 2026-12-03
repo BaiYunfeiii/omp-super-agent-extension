@@ -1,6 +1,6 @@
 # P1 实验 · Router 退出后还能操作 Worker 吗？
 
-[所属 PoC 001](../../docs/poc/001-persistent-workers/README.md)
+[所属 PoC 001](../../docs/poc/001-persistent-workers/README.md) · [共享终端环境](fixture.mjs)也供[多入口答复实验](../decisions/README.md)复用。
 
 2026-12-03 在 Windows 10.0.26200、Bun 1.4.4、OMP 19.2.1 上，两种退出方式均通过。结论仅适用于独立终端宿主持有两个进程的情形。
 
