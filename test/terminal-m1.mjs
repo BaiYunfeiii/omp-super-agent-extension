@@ -79,6 +79,7 @@ async function exercise() {
     writeFileSync(join(agent,"config.yml"),JSON.stringify({
       startup:{setupWizard:false,checkUpdate:false},update:{auto:false},composer:{predictions:false},
       mcp:{shared:false,enableProjectConfig:false},
+      spelling:{autocomplete:"off"},
       modelRoles:{default:"fixture/local"},task:{crossInstance:false},retry:{enabled:false},
     }));
     writeFileSync(join(agent,"models.yml"),JSON.stringify({providers:{fixture:{

@@ -2,6 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
+import {hydrate,initWorkflow,workflow,controlledWrite,interrupt,pending} from "./workflow.mjs";
 import { alive, checkDir, dataHome, directory, identity, inside, local, now, requireThat as must, text } from "./common.mjs";
 
 export function openStore(home=dataHome()) {
@@ -16,10 +17,12 @@ export function openStore(home=dataHome()) {
       launcher INTEGER,pid INTEGER,sid TEXT,state TEXT,seen TEXT);
     CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY,id TEXT,time TEXT,action TEXT,detail TEXT);
     CREATE INDEX IF NOT EXISTS by_ticket ON history(id,seq);`);
+  initWorkflow(db);
+  const effective=t=>({writable:true,notify:"important",acceptance:"manual",reply:"local"});
   const get=id=>{
     const row=db.query("SELECT data FROM tickets WHERE id=?").get(text(id,"工单 ID"));
     must(row,"找不到工单 "+id);
-    return JSON.parse(row.data);
+    return hydrate(JSON.parse(row.data));
   };
   const all=()=>db.query("SELECT data FROM tickets ORDER BY rowid DESC").all().map(r=>JSON.parse(r.data));
   const owner=id=>db.query("SELECT * FROM owners WHERE id=?").get(id);
@@ -47,7 +50,7 @@ export function openStore(home=dataHome()) {
       presence==="stopping" ? "停止中，请退出原终端并核对写者" :
       o ? "回到原 Worker 终端" : t.phase==="stopped" ? "已停止" :
       t.session && !existsSync(t.session.file || "") ? "会话文件缺失，先核对再接续" : "osa worker "+t.id;
-    return {...t,presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
+    return {...hydrate(t),pending:pending(db,t.id),presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
       owner:o ? {pid:o.pid,launcher:o.launcher,state:o.state,seen:o.seen}:null,hint};
   }
   function create(p) {
@@ -87,13 +90,18 @@ export function openStore(home=dataHome()) {
     if(op==="list" && human) return all().map(view);
     const t=get(p.id);
     const o=owner(t.id);
-    if(a.kind==="worker") verify(t,a);
+    if(a.binding) verify(t,a.binding);
+    if(a.kind==="worker") {
+      verify(t,a);
+      must(["show","history","pulse","ask","claim","progress","report","turnEnd"].includes(op),"Worker 无权执行");
+    }
     if(op==="show") return view(t);
     if(op==="history") return db.query("SELECT * FROM history WHERE id=? ORDER BY seq").all(t.id)
       .map(row=>({...row,detail:JSON.parse(row.detail)}));
     if(op==="stop" && human) {
       t.phase="stopped";
       t.revision++;
+      interrupt(db,t,"已停止，核对剩余写者后释放");
       db.query("UPDATE owners SET state='stopping' WHERE id=?").run(t.id);
       return view(save(t,"stop",{actor:a.actor}));
     }
@@ -133,6 +141,7 @@ export function openStore(home=dataHome()) {
     }
     if(op==="exit" && a.kind==="launcher") {
       must(o?.token===a.token && o.launcher===a.pid,"过期退出记录");
+      if(pending(db,t.id).some(x=>x.state==="running")) interrupt(db,t,"执行中断，请核对实际结果");
       if(!p.clean) {
         db.query("UPDATE owners SET state='unknown' WHERE id=?").run(t.id);
         return view(save(t,"interrupted"));
@@ -145,11 +154,20 @@ export function openStore(home=dataHome()) {
       must(alive(o.launcher)===false && (!o.pid || alive(o.pid)===false),"原进程仍在或无法确认退出");
       must(!o.sid || a.lease==="free","原会话占用不明或仍在运行");
       const evidence=text(p.evidence,"原进程和所有写入任务均已退出的核对依据");
+      if(pending(db,t.id).some(x=>x.state==="running")) interrupt(db,t,"失联动作需要核对");
       db.query("DELETE FROM owners WHERE id=? AND token=?").run(t.id,o.token);
       return view(save(t,"release",{evidence}));
     }
-    throw Error("未知操作或当前角色无权执行 "+op);
+    return workflow(api,op,p,a,t);
   }
-  const run=db.transaction((op,p={},a=local)=>dispatch(op,p,a)).immediate;
-  return {db,home,run,get,owner,close:()=>db.close()};
+  const transact=db.transaction(dispatch).immediate;
+  function run(op,p={},a=local) {
+    if(op==="write") {
+      must(a.kind==="worker","只有已绑定 Worker 可调用受控写入");
+      return controlledWrite(api,p,a);
+    }
+    return transact(op,p,a);
+  }
+  const api={db,home,run,get,all,create,save,log,owner,verify,view,effective,close:()=>db.close()};
+  return api;
 }
