@@ -17,6 +17,7 @@
 
 ## 技术验证记录
 
+- [PoC 002 · 并发接管与故障接续](docs/poc/002-worker-recovery/README.md) 覆盖目录竞争、残留写者、损坏会话接续与临时助手重派。
 - [PoC 001 · 独立持久 Worker](docs/poc/001-persistent-workers/README.md) 包含双评审、实测结果、复跑入口和未决问题。
 
 ## 一条典型路径
