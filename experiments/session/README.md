@@ -1,5 +1,7 @@
 # 独立会话、直接答复和中断恢复
 
+[所属 PoC 001](../../docs/poc/001-persistent-workers/README.md)
+
 2026-12-03，Windows 10.0.26200，Node 22.20.0、Bun 1.4.4、OMP 19.2.1。使用真实 OMP CLI 的 RPC 模式、一个[实验扩展](probe.ts)、临时 SQLite 和回环脚本模型。[运行器](run.mjs)模拟终端输入和外部收件。RPC 只用来自动化观察，产品仍计划使用原生终端。独立交互终端另见 [ConPTY 实验](../terminal/README.md)。
 
 ## 复跑

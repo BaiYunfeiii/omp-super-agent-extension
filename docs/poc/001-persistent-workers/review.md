@@ -1,4 +1,6 @@
-# 第一次双评审 · 持久 Worker 需要多少基础设施
+# PoC 001 双评审 · 持久 Worker 需要多少基础设施
+
+[本轮结果](README.md) · [当前架构与决策](../../architecture.md)
 
 2026-12-03。两位临时 Agent 在实验前独立评审了同一份设计。以下记录初判、实验后的裁决和重审条件。
 
@@ -14,7 +16,7 @@
 
 ## 主 Agent 的取舍
 
-[终端实验](../experiments/terminal/README.md)支持独立终端方案。[会话实验](../experiments/session/README.md)说明共享 SQLite 足以跨目录保留决定和离线消息。当前接受这两个方向，接下来优先验证单写者和故障接续。
+[终端实验](../../../experiments/terminal/README.md)支持独立终端方案。[会话实验](../../../experiments/session/README.md)说明共享 SQLite 足以跨目录保留决定和离线消息。当前接受这两个方向，接下来优先验证单写者和故障接续。
 
 | 现在做的决定 | 暂缓 | 重审信号 |
 | --- | --- | --- |
