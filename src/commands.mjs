@@ -8,6 +8,10 @@ export function parse(line) {
   if(op==="project") return [op,{name:args[0],root:args.slice(1).join(" ")}];
   if(op==="new") return ["create",{project:args[0],goal:args.slice(1).join(" ")}];
   if(op==="release") return [op,{id:args[0],rev:Number(args[1]),evidence:args.slice(2).join(" ")}];
+  if(op==="accept") return [op,{id:args[0],version:args[1]}];
+  if(op==="handoff") return [op,{id:args[0],rev:Number(args[1]),digest:args[2],reason:args.slice(3).join(" ")}];
+  if(op==="reconcile") return [op,{id:args[0],rev:Number(args[1]),action:args[2],result:args[3],evidence:args.slice(4).join(" ")}];
+  if(["prepare","handoff.preview","inspect"].includes(op)) return [op,{id:args[0]}];
   if(["grant","ask","feedback","propose","progress"].includes(op))
     return [op,{id:args[0],[op==="grant"?"path":"text"]:args.slice(1).join(" ")}];
   if(["answer","confirm"].includes(op)) return [op,{id:args[0],question:args[1],text:args.slice(2).join(" ")}];
@@ -23,6 +27,8 @@ export const help=[
   "run T1 开始或继续   ·   pause T1   ·   reopen T1   ·   feedback T1 内容",
   "grant T1 相对文件名（允许写入或覆盖）   ·   restrict T1 撤销写入",
   "ask T1 问题   ·   answer T1 Q编号 明确答复   ·   propose T1 候选   ·   confirm T1 Q编号.版本",
+  "prepare T1 准备项目目录   ·   accept T1 V编号   ·   handoff.preview T1 查看接续依据",
+  "handoff T1 版本 摘要 核对理由   ·   inspect T1   ·   reconcile T1 版本 动作ID done|cancel|retry|pause 依据",
   "在独立终端执行 osa worker T1。命令行也支持 osa <操作> - 从 stdin 读取 JSON。",
 ].join("\n");
 export function format(value) {
@@ -35,6 +41,8 @@ export function format(value) {
     value.question?.candidate ? "候选  "+value.question.candidate+"  /osa confirm "+value.id+" "+value.question.id+"."+value.question.number : "",
     value.decisions?.length ? "最近决定  "+JSON.stringify(value.decisions.at(-1)) : "",
     value.checkpoint || "",value.reason || "",
+    value.delivery ? "交付 "+value.delivery.version+" · "+value.delivery.digest+"\n"+value.delivery.evidence.summary : "",
+    value.handoff ? "接续待办 "+JSON.stringify(value.handoff) : "",
     ...value.pending.map(j=>j.state+" "+j.action+" "+JSON.stringify(j.detail)),
     "会话  "+(value.session?.id || "未绑定")+(value.session && !value.historyFilePresent ? " · 未找到已保存历史" : ""),
     "版本  "+value.rev,value.hint].filter(Boolean).join("\n");

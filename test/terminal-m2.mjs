@@ -185,8 +185,9 @@ async function exercise() {
     assert.ok(!result.timedOut && !result.cancelled);
     if(failure) throw failure;
     const t=show(), history=invoke("history","T1");
-    assert.ok(["paused","review"].includes(t.phase),t.phase);
-    assert.ok(JSON.stringify(t.delivery || t.checkpoint).includes("M2_LAYOUT_READY"));
+    assert.equal(t.phase,"review");
+    assert.equal(t.delivery.version,"V1");
+    assert.ok(JSON.stringify(t.delivery).includes("M2_LAYOUT_READY"));
     assert.equal(t.presence,"offline");
     assert.equal(t.question,null);
     assert.equal(t.decisions.length,1);

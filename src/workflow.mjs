@@ -128,6 +128,7 @@ export function workflow(api,op,p,a,t) {
   }
   notStopped();
   if(op==="grant" && a.kind==="local") {
+    must(!t.handoff,"接续期间不能扩大写入权限");
     must(api.effective(t).writable,"当前策略禁止写入");
     const file=fileTarget(t,p.path,api.home).name;
     must(!pending(db,t.id).length,"已有动作，请先完成或暂停核对");
@@ -191,18 +192,12 @@ export function workflow(api,op,p,a,t) {
     }
     db.query("UPDATE actions SET state='running',owner=? WHERE action=?").run(a.token,job.action);
     return {action:job.action,id:t.id,goal:t.goal,mandate:t.mandate,decisions:t.decisions,
+      reason:job.detail,
       feedback:t.feedback,files:t.writable && api.effective(t).writable?t.files:[],policy:api.effective(t),checkpoint:t.checkpoint};
   }
   if(op==="progress" && a.kind==="worker") {
     t.checkpoint=text(p.text,"进度");
     return store("progress",{text:t.checkpoint});
-  }
-  if(op==="report" && a.kind==="worker") {
-    must(t.phase==="working" && !t.question && !pending(db,t.id).some(x=>x.state!=="running"),"请先处理待办");
-    complete(db,t,a.token);
-    t.checkpoint=text(p.summary,"摘要")+"\n检查："+text(p.checks,"检查");
-    t.phase="paused";t.reason="已报告，等待人工核对";
-    return store("report",{checkpoint:t.checkpoint});
   }
   if(op==="turnEnd" && a.kind==="worker") {
     if(!pending(db,t.id).some(x=>x.state==="running")) return null;

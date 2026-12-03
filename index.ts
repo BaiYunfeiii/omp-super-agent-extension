@@ -16,7 +16,7 @@ const routerGuide = "Coordinate local tickets. Use osa_route to list, inspect or
 
 export default function superAgent(pi) {
   const worker=process.env.OSA_ROLE==="worker", ticket=process.env.OSA_TICKET;
-  let router=process.env.OSA_ROLE==="router", store, timer, bound, last="", dispatching=false;
+  let router=process.env.OSA_ROLE==="router", store, timer, bound, last="", dispatching=false, candidate=false;
   const state=()=>store ??= openStore();
   const sid=ctx=>ctx.sessionManager.getSessionId();
   const main=ctx=>ctx.agent.kind==="main";
@@ -31,6 +31,10 @@ export default function superAgent(pi) {
   }
   function render(ctx) {
     if(!main(ctx) || (!worker && !router)) return;
+    if(candidate) {
+      ctx.ui.setStatus("osa","正在接续 · 禁止实施，失败时退出并核对候选");
+      return;
+    }
     try {
       const rows=worker ? [own(ctx,"pulse")] : state().run("list");
       const priority=t=>["waiting","check","review","paused"].includes(t.phase)?0:1;
@@ -63,8 +67,17 @@ export default function superAgent(pi) {
     timer?.();last="";
     if(worker && !bound) {
       const a=actor(ctx);
-      state().run("bind",{id:ticket},{...a,kind:"launch-child"});
+      const result=state().run("bind",{id:ticket},{...a,kind:"launch-child"});
       bound=a.sid;
+      if(result.handoffInput) {
+        candidate=true;
+        ctx.setTimeout(()=>{
+          try {
+            own(ctx,"checkCandidate");
+            pi.sendMessage({customType:"osa-handoff",content:result.handoffInput,display:true},{triggerTurn:true});
+          } catch(e) {ctx.ui.notify(e.message,"warning");}
+        },600);
+      }
     }
     if(worker || router) {
       render(ctx);
@@ -90,9 +103,23 @@ export default function superAgent(pi) {
   });
   pi.on("session_shutdown",()=>{timer?.();store?.close();store=undefined;});
   pi.on("before_agent_start",(event,ctx)=>{
+    if(candidate) return {systemPrompt:"Receive the handoff as historical context only. No tools. Acknowledge receipt in one sentence."};
     if(main(ctx) && (worker || router)) return {systemPrompt:event.systemPrompt+"\n\n"+(worker?workerGuide:routerGuide)};
   });
-  pi.on("agent_end",(event,ctx)=>{
+  pi.on("agent_end",async (event,ctx)=>{
+    if(candidate && main(ctx) && !event.willContinue) {
+      const lastMessage=event.messages.at(-1);
+      if(lastMessage?.role!=="assistant" || lastMessage.stopReason!=="stop") {
+        ctx.ui.notify("接续未完成，请退出并核对候选","warning");return;
+      }
+      try {
+        await Bun.sleep(200);
+        own(ctx,"finishHandoff");
+        candidate=false;last="";render(ctx);
+        ctx.ui.notify("已保存接续会话，请核对后继续");
+      } catch(e) {ctx.ui.notify("接续待核对："+e.message,"warning");}
+      return;
+    }
     if(worker && main(ctx) && !event.willContinue && dispatching) {
       dispatching=false;
       try {own(ctx,"turnEnd");} catch(e) {ctx.ui.notify(e.message,"warning");}
@@ -117,7 +144,7 @@ export default function superAgent(pi) {
     } catch(e) {return {block:true,reason:e.message};}
   });
   pi.on("input",(event,ctx)=>{
-    if(worker && (!main(ctx)||sid(ctx)!==bound || /^\s*[!%]/.test(event.text)) && event.text!=="/quit") {
+    if(worker && (candidate || !main(ctx)||sid(ctx)!==bound || /^\s*[!%]/.test(event.text)) && event.text!=="/quit") {
       ctx.ui.notify("Worker 未绑定或不允许直接执行命令","warning");
       return {handled:true};
     }

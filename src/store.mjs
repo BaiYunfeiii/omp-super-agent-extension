@@ -3,6 +3,9 @@ import { existsSync, mkdirSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
 import {hydrate,initWorkflow,workflow,controlledWrite,interrupt,pending} from "./workflow.mjs";
+import {deliver,prepareTicket} from "./delivery.mjs";
+import {isGit,verifyWorkspace} from "./workspace.mjs";
+import {previewHandoff,handoffProof,approveHandoff,bindCandidate,finishHandoff,reconcile,checkHistory,checkCandidate,inspectUnknown} from "./recovery.mjs";
 import { alive, checkDir, dataHome, directory, identity, inside, local, now, requireThat as must, text } from "./common.mjs";
 
 export function openStore(home=dataHome()) {
@@ -49,7 +52,8 @@ export function openStore(home=dataHome()) {
     const hint=presence==="unknown" ? "占用不明，核对终端和残留写者后再接管" :
       presence==="stopping" ? "停止中，请退出原终端并核对写者" :
       o ? "回到原 Worker 终端" : t.phase==="stopped" ? "已停止" :
-      t.session && !existsSync(t.session.file || "") ? "会话文件缺失，先核对再接续" : "osa worker "+t.id;
+      t.handoff?.candidate ? "候选待核对，退出后用 reconcile 核对" :
+      !t.handoff && t.session && !existsSync(t.session.file || "") ? "会话文件缺失，先核对再接续" : "osa worker "+t.id;
     return {...hydrate(t),pending:pending(db,t.id),presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
       owner:o ? {pid:o.pid,launcher:o.launcher,state:o.state,seen:o.seen}:null,hint};
   }
@@ -60,7 +64,10 @@ export function openStore(home=dataHome()) {
     const dir=directory(p.dir ? resolve(pr.root,p.dir) : pr.root);
     must(inside(pr.root,dir),"目录必须属于已登记项目");
     const id="T"+db.query("INSERT INTO sequence DEFAULT VALUES RETURNING n").get().n;
+    const mode=p.mode ?? (p.dir || !isGit(dir) ? "existing" : "worktree");
+    must(["existing","worktree","research"].includes(mode),"无效工作目录策略");
     const t={id,project,user:process.env.OSA_USER || "default",root:pr.root,dir,dirIdentity:identity(dir),
+      plan:{root:dir,mode,base:p.base,branchPrefix:p.branchPrefix},investigation:p.investigation===true,
       goal:text(p.goal,"目标"),mandate:text(p.mandate || "只读调查","授权"),writable:false,
       revision:1,rev:1,phase:"open",session:null,assignments:[],created:now(),updated:now()};
     db.query("INSERT INTO tickets VALUES (?,?)").run(id,JSON.stringify(t));
@@ -96,6 +103,7 @@ export function openStore(home=dataHome()) {
       must(["show","history","pulse","ask","claim","progress","report","turnEnd"].includes(op),"Worker 无权执行");
     }
     if(op==="show") return view(t);
+    if(op==="reconcile" && human && !a.binding) return reconcile(api,t,p);
     if(op==="history") return db.query("SELECT * FROM history WHERE id=? ORDER BY seq").all(t.id)
       .map(row=>({...row,detail:JSON.parse(row.detail)}));
     if(op==="stop" && human) {
@@ -110,7 +118,8 @@ export function openStore(home=dataHome()) {
       must(t.phase!=="stopped","工单已停止");
       checkDir(t);
       if(t.session) {
-        must(t.session.file && existsSync(t.session.file),"原会话文件缺失，禁止静默新建");
+        if(t.handoff) must(!t.handoff.candidate && t.handoff.rev===t.rev && a.proofRev===t.rev,"接续版本不符，请核对");
+        else must(t.session.file && existsSync(t.session.file),"原会话文件缺失，禁止静默新建");
         must(a.expected===t.session.id && a.lease==="free","会话仍占用、状态未知或已变化");
       } else must(!a.expected,"会话已变化");
       for(const other of db.query("SELECT * FROM owners").all())
@@ -120,6 +129,7 @@ export function openStore(home=dataHome()) {
       db.query("INSERT INTO owners VALUES (?,?,?,?,?,NULL,NULL,'starting',?)")
         .run(t.id,token,t.dir,t.dirIdentity,a.pid,now());
       t.assignments.push({id:token,at:now(),dir:t.dir});
+      if(t.handoff) t.handoff.rev=t.rev+1;
       save(t,"reserve",{token});
       return {ticket:t,token};
     }
@@ -127,6 +137,7 @@ export function openStore(home=dataHome()) {
       must(o?.token===a.token && o.state==="starting" && o.launcher===a.launcher,"启动记录已失效");
       checkDir(t);
       must(directory(a.cwd)===t.dir && a.sid && a.file,"会话目录或持久化设置不符");
+      if(t.handoff) return bindCandidate(api,t,a);
       must(!t.session || t.session.id===a.sid,"会话意外分叉，停止派工");
       t.session={id:a.sid,file:a.file};
       t.assignments.at(-1).session=t.session;
@@ -162,8 +173,23 @@ export function openStore(home=dataHome()) {
   }
   const transact=db.transaction(dispatch).immediate;
   function run(op,p={},a=local) {
+    if(op==="inspect" && a.kind==="local" && !a.binding) return inspectUnknown(api,p.id);
+    if(op==="checkCandidate" && a.kind==="worker") return checkCandidate(api,p.id,a);
+    if(op==="prepare" && a.kind==="local" && !a.binding) return view(prepareTicket(api,p.id));
+    if(op==="handoff.preview" && a.kind==="local" && !a.binding) return previewHandoff(api,p.id);
+    if(op==="handoff" && a.kind==="local" && !a.binding) return approveHandoff(api,p);
+    if(op==="finishHandoff" && a.kind==="worker") return finishHandoff(api,p,a);
+    if(op==="reserve" && a.kind==="launcher") {
+      must(get(p.id).phase!=="stopped","工单已停止");
+      const t=prepareTicket(api,p.id);
+      if(t.session && !t.handoff && !owner(t.id) && a.lease==="free") checkHistory(t);
+      if(t.handoff) a={...a,proofRev:handoffProof(api,t.id)};
+    }
+    if(op==="grant" && a.kind==="local") prepareTicket(api,p.id);
+    if(op==="report" || op==="accept") return deliver(api,op,p,a);
     if(op==="write") {
       must(a.kind==="worker","只有已绑定 Worker 可调用受控写入");
+      verifyWorkspace(get(p.id).workspace);
       return controlledWrite(api,p,a);
     }
     return transact(op,p,a);

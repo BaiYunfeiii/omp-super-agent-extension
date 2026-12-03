@@ -2,12 +2,13 @@
 
 让一个人可以同时带着几张工单工作。你可以让 Router 统一协调，也可以直接进入某个 Worker，讨论方案、改变要求、验收结果。关闭终端后，下一次仍能找到原工单。
 
-**当前阶段 M2 · 决策与实施。** 先读[运行环境](docs/runtime.md)。本仓库使用 `main` 主干。下方 PoC 命令仅用于复查实验。
+**当前阶段 M3 · 恢复与交付。** 先读[运行环境](docs/runtime.md)。本仓库使用 `main` 主干。下方 PoC 命令仅用于复查实验。
 
 ## 迭代验收
 
 - [M1 · 本地双工单](docs/releases/m1/README.md)
 - [M2 · 决策与实施](docs/releases/m2/README.md)
+- [M3 · 恢复与交付](docs/releases/m3/README.md)
 
 ## 阅读入口
 

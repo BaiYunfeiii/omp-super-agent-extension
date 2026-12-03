@@ -62,7 +62,7 @@ test("resume requires original history, known free lease and exact identity",()=
   const resume={...launch,expected:"original",lease:"free"};
   expect(()=>run("reserve",t,resume)).toThrow();
   expect(run("show",t).goal).toBe("原始请求");
-  writeFileSync(file,"fixture");
+  writeFileSync(file,JSON.stringify({type:"session",id:"original",cwd:t.dir})+'\n{"type":"message","message":{"role":"user"}}\n');
   expect(()=>run("reserve",t,{...resume,lease:"unknown"})).toThrow();
   const second=run("reserve",t,resume);
   expect(()=>bind(run,t.id,second.token,file,"fork")).toThrow();

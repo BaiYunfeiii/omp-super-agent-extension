@@ -29,4 +29,4 @@
 {"phase":"paused","presence":"offline","question":"Q6","answer":"fullscreen","steps":["ask","waiting","held","still-waiting","ungranted","granted","report","done"]}
 ```
 
-M2 将报告记为接续摘要并暂停等待人工核对。驱动也接受后续版本进入 review 并形成正式交付记录。该运行未测试用户验收或 Git 交付。终端为真实 OMP 交互会话，按键和模型回复由脚本控制，假设本机操作者可信。结果只适用于受控工具路径，无法据此宣称操作系统级隔离。
+M2 将报告记为接续摘要并暂停等待人工核对。自 M3 起，复跑驱动要求进入 review 并形成 V1 交付。该运行未测试用户验收或 Git 交付。终端为真实 OMP 交互会话，按键和模型回复由脚本控制，假设本机操作者可信。结果只适用于受控工具路径，无法据此宣称操作系统级隔离。

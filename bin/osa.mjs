@@ -28,7 +28,7 @@ async function launch(store,id) {
   const [exe,...args]=command;
   args.push("--extension",join(base,"index.ts"));
   args.push("--tools",id?"read,osa_work":"read,osa_route");
-  if(expected) args.push("--resume",expected);
+  if(expected && !reservation.ticket.handoff) args.push("--resume",expected);
   const env={...process.env,OSA_HOME:store.home,OSA_ROLE:id?"worker":"router",
     OSA_TICKET:id||"",OSA_TOKEN:reservation?.token||"",OSA_LAUNCHER:String(process.pid)};
   let clean=false;
