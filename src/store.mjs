@@ -1,0 +1,155 @@
+import { Database } from "bun:sqlite";
+import { existsSync, mkdirSync } from "node:fs";
+import { join, resolve } from "node:path";
+import { randomUUID } from "node:crypto";
+import { alive, checkDir, dataHome, directory, identity, inside, local, now, requireThat as must, text } from "./common.mjs";
+
+export function openStore(home=dataHome()) {
+  mkdirSync(home,{recursive:true,mode:0o700});
+  home=directory(home);
+  const db=new Database(join(home,"osa.sqlite"),{create:true,strict:true});
+  db.exec(`PRAGMA busy_timeout=5000; PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+    CREATE TABLE IF NOT EXISTS projects(name TEXT PRIMARY KEY,root TEXT NOT NULL,identity TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS sequence(n INTEGER PRIMARY KEY AUTOINCREMENT);
+    CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY,token TEXT UNIQUE,dir TEXT,identity TEXT,
+      launcher INTEGER,pid INTEGER,sid TEXT,state TEXT,seen TEXT);
+    CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY,id TEXT,time TEXT,action TEXT,detail TEXT);
+    CREATE INDEX IF NOT EXISTS by_ticket ON history(id,seq);`);
+  const get=id=>{
+    const row=db.query("SELECT data FROM tickets WHERE id=?").get(text(id,"工单 ID"));
+    must(row,"找不到工单 "+id);
+    return JSON.parse(row.data);
+  };
+  const all=()=>db.query("SELECT data FROM tickets ORDER BY rowid DESC").all().map(r=>JSON.parse(r.data));
+  const owner=id=>db.query("SELECT * FROM owners WHERE id=?").get(id);
+  const log=(id,action,detail={})=>db.query("INSERT INTO history(id,time,action,detail) VALUES (?,?,?,?)")
+    .run(id,now(),action,JSON.stringify(detail));
+  function save(t,action,detail={}) {
+    const previous=t.rev;
+    t.rev++;
+    t.updated=now();
+    const n=db.query("UPDATE tickets SET data=? WHERE id=? AND json_extract(data,'$.rev')=?")
+      .run(JSON.stringify(t),t.id,previous).changes;
+    must(n===1,"工单已变化，请刷新后重试");
+    log(t.id,action,{rev:t.rev,...detail});
+    return t;
+  }
+  function view(t) {
+    const o=owner(t.id);
+    let presence="offline";
+    if(o) {
+      presence=o.state;
+      if(alive(o.launcher)!==true || (o.pid && alive(o.pid)!==true) || Date.now()-Date.parse(o.seen)>20000)
+        presence="unknown";
+    }
+    const hint=presence==="unknown" ? "占用不明，核对终端和残留写者后再接管" :
+      presence==="stopping" ? "停止中，请退出原终端并核对写者" :
+      o ? "回到原 Worker 终端" : t.phase==="stopped" ? "已停止" :
+      t.session && !existsSync(t.session.file || "") ? "会话文件缺失，先核对再接续" : "osa worker "+t.id;
+    return {...t,presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
+      owner:o ? {pid:o.pid,launcher:o.launcher,state:o.state,seen:o.seen}:null,hint};
+  }
+  function create(p) {
+    const project=text(p.project,"项目名",80);
+    const pr=db.query("SELECT * FROM projects WHERE name=?").get(project);
+    must(pr && identity(pr.root)===pr.identity,"请先登记并核对项目 "+project);
+    const dir=directory(p.dir ? resolve(pr.root,p.dir) : pr.root);
+    must(inside(pr.root,dir),"目录必须属于已登记项目");
+    const id="T"+db.query("INSERT INTO sequence DEFAULT VALUES RETURNING n").get().n;
+    const t={id,project,user:process.env.OSA_USER || "default",root:pr.root,dir,dirIdentity:identity(dir),
+      goal:text(p.goal,"目标"),mandate:text(p.mandate || "只读调查","授权"),writable:false,
+      revision:1,rev:1,phase:"open",session:null,assignments:[],created:now(),updated:now()};
+    db.query("INSERT INTO tickets VALUES (?,?)").run(id,JSON.stringify(t));
+    log(id,"create",{goal:t.goal,mandate:t.mandate,dir});
+    return t;
+  }
+  function verify(t,a) {
+    const o=owner(t.id);
+    must(o && o.token===a.token && o.state==="online" && o.sid===a.sid && o.pid===a.pid,
+      "当前会话或派工已失效");
+    checkDir(t);
+    return o;
+  }
+  function dispatch(op,p,a) {
+    const human=a.kind==="local";
+    if(op==="project") {
+      must(human,"仅本机操作者可登记项目");
+      const name=text(p.name,"项目名",80), root=directory(p.root);
+      must(!/\s/.test(name),"项目名不能含空格");
+      db.query("INSERT OR IGNORE INTO projects VALUES (?,?,?)").run(name,root,identity(root));
+      const pr=db.query("SELECT * FROM projects WHERE name=?").get(name);
+      must(pr.root===root && pr.identity===identity(root),"同名项目已指向其他目录");
+      return pr;
+    }
+    if(op==="projects" && human) return db.query("SELECT * FROM projects ORDER BY name").all();
+    if(op==="create" && human) return view(create(p));
+    if(op==="list" && human) return all().map(view);
+    const t=get(p.id);
+    const o=owner(t.id);
+    if(a.kind==="worker") verify(t,a);
+    if(op==="show") return view(t);
+    if(op==="history") return db.query("SELECT * FROM history WHERE id=? ORDER BY seq").all(t.id)
+      .map(row=>({...row,detail:JSON.parse(row.detail)}));
+    if(op==="stop" && human) {
+      t.phase="stopped";
+      t.revision++;
+      db.query("UPDATE owners SET state='stopping' WHERE id=?").run(t.id);
+      return view(save(t,"stop",{actor:a.actor}));
+    }
+    if(op==="reserve" && a.kind==="launcher") {
+      must(!o,"已有占用，请查看原终端或核对失联原因");
+      must(t.phase!=="stopped","工单已停止");
+      checkDir(t);
+      if(t.session) {
+        must(t.session.file && existsSync(t.session.file),"原会话文件缺失，禁止静默新建");
+        must(a.expected===t.session.id && a.lease==="free","会话仍占用、状态未知或已变化");
+      } else must(!a.expected,"会话已变化");
+      for(const other of db.query("SELECT * FROM owners").all())
+        must(other.identity!==t.dirIdentity && !inside(other.dir,t.dir) && !inside(t.dir,other.dir),
+          "目录与 "+other.id+" 重叠，等待原写者释放");
+      const token=randomUUID();
+      db.query("INSERT INTO owners VALUES (?,?,?,?,?,NULL,NULL,'starting',?)")
+        .run(t.id,token,t.dir,t.dirIdentity,a.pid,now());
+      t.assignments.push({id:token,at:now(),dir:t.dir});
+      save(t,"reserve",{token});
+      return {ticket:t,token};
+    }
+    if(op==="bind" && a.kind==="launch-child") {
+      must(o?.token===a.token && o.state==="starting" && o.launcher===a.launcher,"启动记录已失效");
+      checkDir(t);
+      must(directory(a.cwd)===t.dir && a.sid && a.file,"会话目录或持久化设置不符");
+      must(!t.session || t.session.id===a.sid,"会话意外分叉，停止派工");
+      t.session={id:a.sid,file:a.file};
+      t.assignments.at(-1).session=t.session;
+      if(t.phase==="open") t.phase="working";
+      db.query("UPDATE owners SET state='online',pid=?,sid=?,seen=? WHERE id=?")
+        .run(a.pid,a.sid,now(),t.id);
+      return view(save(t,"bind",{session:t.session}));
+    }
+    if(op==="pulse" && a.kind==="worker") {
+      db.query("UPDATE owners SET seen=? WHERE id=?").run(now(),t.id);
+      return view(t);
+    }
+    if(op==="exit" && a.kind==="launcher") {
+      must(o?.token===a.token && o.launcher===a.pid,"过期退出记录");
+      if(!p.clean) {
+        db.query("UPDATE owners SET state='unknown' WHERE id=?").run(t.id);
+        return view(save(t,"interrupted"));
+      }
+      db.query("DELETE FROM owners WHERE id=? AND token=?").run(t.id,a.token);
+      return view(save(t,"exit"));
+    }
+    if(op==="release" && a.kind==="reconciler") {
+      must(o && t.rev===p.rev && o.token===a.token,"请刷新占用记录");
+      must(alive(o.launcher)===false && (!o.pid || alive(o.pid)===false),"原进程仍在或无法确认退出");
+      must(!o.sid || a.lease==="free","原会话占用不明或仍在运行");
+      const evidence=text(p.evidence,"原进程和所有写入任务均已退出的核对依据");
+      db.query("DELETE FROM owners WHERE id=? AND token=?").run(t.id,o.token);
+      return view(save(t,"release",{evidence}));
+    }
+    throw Error("未知操作或当前角色无权执行 "+op);
+  }
+  const run=db.transaction((op,p={},a=local)=>dispatch(op,p,a)).immediate;
+  return {db,home,run,get,owner,close:()=>db.close()};
+}

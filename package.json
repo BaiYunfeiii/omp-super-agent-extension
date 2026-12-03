@@ -1,0 +1,11 @@
+{
+  "name": "omp-super-agent-extension",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "description": "Persistent local tickets and independent Oh My Pi workers",
+  "bin": { "osa": "bin/osa.mjs" },
+  "files": ["index.ts", "src", "bin", "skills", "rules", "docs", "GLOSSARY.md"],
+  "scripts": { "test": "bun test ./test", "osa": "bun bin/osa.mjs" },
+  "engines": { "bun": ">=1.3.14" }
+}
