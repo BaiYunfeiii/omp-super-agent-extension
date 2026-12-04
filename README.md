@@ -2,7 +2,7 @@
 
 用原生 OMP 终端协调多张长期工单。Router 统一查看任务，每个 Worker 独立对话和恢复。你可以直接给 Worker 答复、要求返工并验收指定版本。
 
-**本地 MVP 0.4.1 · 等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到公共仓库或包注册表。
+**本地 MVP 0.4.1 · 等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到包注册表。
 
 [产品 Backlog](docs/backlog.md) · [0.4.1 改动与验收](docs/releases/0.4.1/README.md) · [完整回归记录](docs/releases/0.4.1/verification.md)
 
