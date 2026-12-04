@@ -4,6 +4,7 @@ import {mkdtempSync,mkdirSync,realpathSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {basename,dirname,join} from "node:path";
 import {openStore} from "../src/store.mjs";
+import {format,phaseLabel} from "../src/commands.mjs";
 
 let temp,home,root,store;
 const parent=realpathSync(tmpdir()),source="demo-im",project="shop";
@@ -135,10 +136,39 @@ test("S6 post-acceptance feedback preserves history, withdraws notice and requir
   expect(t.phase).toBe("accepted");
   expect(t.delivery).toBeNull();
   expect(t.pending).toHaveLength(0);
+  expect(format(run("list"))).toContain("1 条反馈待处理");
+  run("restrict",{id});
+  expect(phaseLabel(run("show",{id}))).toContain("1 条反馈待处理");
   expect(run("history",{id}).some(x=>x.action==="accept")).toBe(true);
   expect(listen("pull",{source}).messages).toEqual([]);
   expect(()=>run("run",{id})).toThrow();
   expect(run("reopen",{id}).phase).toBe("paused");
+  run("report",{id,summary:"补充移动端",checks:"人工核对",addressed:[t.feedback[0].id]});
+  expect(phaseLabel(run("accept",{id,version:"V2"}))).toBe("已验收 · V2");
+});
+
+test("S6/S8 an accepted delivery withdrawn after a file change is not new feedback",()=>{
+  const {id}=listen("ingest",event);
+  run("pause",{id});
+  const file="report.txt";
+  writeFileSync(join(root,file),"reviewed");
+  run("report",{id,summary:"result",checks:"manual review",files:[file]});
+  run("accept",{id,version:"V1"});
+  const [m]=listen("pull",{source}).messages;
+  writeFileSync(join(root,file),"changed after acceptance");
+  expect(listen("check",{source,operationId:m.operationId,claim:m.claim}).allowed).toBe(false);
+  const t=run("show",{id});
+  expect(t.phase).toBe("accepted");
+  expect(phaseLabel(t)).toBe("历史已验收 · 当前无交付，需核对");
+  expect(()=>run("run",{id})).toThrow();
+});
+
+test("automatic acceptance and manual acceptance use the same label",()=>{
+  configure({acceptance:"auto-readonly"});
+  const {id}=run("create",{project,goal:"只查原因",investigation:true});
+  const t=run("report",{id,summary:"result",checks:"manual review"});
+  expect(phaseLabel(t)).toBe("已验收 · V1");
+  expect(phaseLabel(run("feedback",{id,text:"补充说明"}))).toContain("1 条反馈待处理");
 });
 
 test("S8 pre-send check notices changes to a delivered file without ticket edits",()=>{

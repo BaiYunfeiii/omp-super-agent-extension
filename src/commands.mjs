@@ -42,24 +42,53 @@ export const help=[
 ].join("\n");
 const phases={open:"待派工",working:"进行中",waiting:"等你决定",review:"待验收",paused:"已暂停",
   check:"待核对",accepted:"已验收",stopped:"已停止"};
-export const phaseLabel=t=>phases[t.phase] ?? t.phase;
+// Acceptance is historical. A missing current delivery may also mean its evidence
+// changed, so distinguish that case using unresolved feedback, never reason text.
+const withdrawn=t=>t.phase==="accepted" && !t.delivery;
+const outstanding=t=>(t.feedback??[]).filter(f=>!f.addressedBy);
+export function phaseLabel(t) {
+  if(withdrawn(t)) {
+    const count=outstanding(t).length;
+    return "历史已验收 · "+(count ? count+" 条反馈待处理" : "当前无交付，需核对");
+  }
+  if(t.phase==="accepted" && t.delivery?.version) return "已验收 · "+t.delivery.version;
+  return phases[t.phase] ?? t.phase;
+}
+const priority=t=>["waiting","check","review","paused"].includes(t.phase) ? 0 : withdrawn(t) ? 1 : 2;
+const ordered=rows=>[...rows].sort((a,b)=>priority(a)-priority(b));
+const inline=s=>s.replace(/[\u0000-\u001f\u007f]/g," ");
 function hint(t) {
+  if(withdrawn(t)) {
+    const warning=["unknown","stopping"].includes(t.presence) ? t.hint+"。 " : "";
+    return warning+"查看 /osa show "+t.id+"，如需继续请在 Router 用 /osa reopen "+t.id;
+  }
   if(process.env.OSA_DEMO_NAME && t.hint==="osa worker "+t.id)
     return "在新的 PowerShell 窗口运行 .\\demo\\start.ps1 worker -Run "+process.env.OSA_DEMO_NAME+" -Ticket "+t.id;
   return t.hint;
 }
+export function panelLines(rows) {
+  const sorted=ordered(rows);
+  const lines=sorted.slice(0,6).map(t=>{
+    const note=t.question ? t.question.id+" "+t.question.text : t.reason;
+    return inline(t.id+" · "+phaseLabel(t)+" / "+t.presence+" · "+t.project+" · "+t.goal.slice(0,40)+
+      (note?" · "+note:"")).slice(0,140);
+  });
+  const hidden=sorted.slice(6).filter(t=>priority(t)<2).length;
+  if(hidden) lines.push("另有 "+hidden+" 项待跟进，见 /osa list");
+  return lines;
+}
 export function format(value) {
   if(typeof value==="string") return value;
   if(Array.isArray(value) && value.every(t=>t.presence))
-    return value.map(t=>t.id+"  "+t.project+"  "+phaseLabel(t)+" / "+t.presence+"  "+t.goal.slice(0,64)+"  "+hint(t)).join("\n") || "暂无记录";
-  if(value?.presence) return [value.id+" · "+value.project+" · "+phaseLabel(value)+" / "+value.presence,
+    return ordered(value).map(t=>inline(t.id+"  "+phaseLabel(t)+"  "+t.project+" / "+t.presence+"  "+t.goal.slice(0,64)+"  "+hint(t))).join("\n") || "暂无记录";
+  if(value?.presence) return [value.id+" · "+phaseLabel(value)+" · "+value.project+" / "+value.presence,
     value.goal,"初始范围  "+value.mandate,"写入清单  "+(value.writable && value.effective?.writable?value.files.join(", "):"只读"),
     "目录  "+value.dir+(value.workspace?"":"（准备前的项目路径）"),value.guide||"",
     value.question ? value.question.id+"  "+value.question.text : "",
     value.question && value.phase==="waiting" ? "明确答复  /osa answer "+value.id+" "+value.question.id+" 你的选择" : "",
     value.question?.candidate ? "候选  "+value.question.candidate+"  /osa confirm "+value.id+" "+value.question.id+"."+value.question.number : "",
     value.decisions?.length ? "最近决定  "+JSON.stringify(value.decisions.at(-1)) : "",
-    ...value.feedback.filter(f=>!f.addressedBy).map(f=>"待处理反馈 "+f.id+" "+f.text),
+    ...outstanding(value).map(f=>"待处理反馈 "+f.id+" "+f.text),
     value.checkpoint || "",value.reason || "",
     value.delivery ? "交付 "+value.delivery.version+" · "+value.delivery.digest+"\n"+value.delivery.evidence.summary : "",
     value.phase==="review" ? "核对后验收  /osa accept "+value.id+" "+value.delivery.version : "",

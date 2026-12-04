@@ -2,9 +2,11 @@
 
 用原生 OMP 终端协调多张长期工单。Router 统一查看任务，每个 Worker 独立对话和恢复。你可以直接给 Worker 答复、要求返工并验收指定版本。
 
-**本地 MVP 0.4.0 · M1–M4 已实现，等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到公共仓库或包注册表。
+**本地 MVP 0.4.1 · 等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到公共仓库或包注册表。
 
-[独立验收结论为有条件通过](docs/releases/m4/independent/README.md)。多单时，验收后收到新反馈的工单可能仍只显示“已验收”。请用 `/osa show 工单号` 核对当前交付和待处理反馈。
+[产品 Backlog](docs/backlog.md) · [0.4.1 改动与验收](docs/releases/0.4.1/README.md) · [完整回归记录](docs/releases/0.4.1/verification.md)
+
+0.4.1 修复了[独立验收](docs/releases/m4/independent/README.md)发现的多单提示遗漏。列表会标明历史验收后的待处理反馈，面板也会提示未显示的待跟进数量。
 
 ## 先体验，再接入真实项目
 
@@ -23,6 +25,7 @@
 
 | 想了解什么 | 从这里开始 |
 | --- | --- |
+| 下一步做什么，哪些已完成或暂缓 | [产品 Backlog](docs/backlog.md) |
 | 首版做什么，按什么顺序交付，怎样验收 | [本地 MVP](docs/mvp.md) |
 | 系统怎样工作，为什么这样设计，什么情况下重新考虑 | [总体技术方案与架构决策](docs/architecture.md) |
 | Router、Worker、工单、会话和授权分别指什么 | [术语](GLOSSARY.md) |

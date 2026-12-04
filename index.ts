@@ -1,5 +1,5 @@
 import {openStore} from "./src/store.mjs";
-import {parse,format,help,phaseLabel} from "./src/commands.mjs";
+import {parse,format,help,panelLines} from "./src/commands.mjs";
 import {existsSync,realpathSync} from "node:fs";
 import {resolve} from "node:path";
 import {inside,requireThat as must} from "./src/common.mjs";
@@ -50,16 +50,13 @@ export default function superAgent(pi) {
         if(worker && old && !ctx.isIdle() && (old.revision!==t.revision || (changed && t.phase==="paused"))) ctx.abort();
         seen.set(t.id,{phase:t.phase,reason:t.reason,question:t.question?.id,checkpoint:t.checkpoint,revision:t.revision});
       }
-      const priority=t=>["waiting","check","review","paused"].includes(t.phase)?0:1;
-      const lines=rows.sort((a,b)=>priority(a)-priority(b)).map(t=>
-        (t.id+" "+t.project+" · "+phaseLabel(t)+" / "+t.presence+" · "+t.goal.slice(0,40)+
-        (t.question?" · "+t.question.id+" "+t.question.text:t.reason?" · "+t.reason:""))
-          .replace(/[\u0000-\u001f\u007f]/g," ").slice(0,140));
       const label=(worker?"Worker "+ticket:"Router")+" · "+rows.length+" 张";
-      if(last!==JSON.stringify(lines)) {
+      const lines=[label,...panelLines(rows)];
+      const key=JSON.stringify(lines);
+      if(last!==key) {
         ctx.ui.setStatus("osa",label);
-        ctx.ui.setWidget("osa",[label,...lines.slice(0,6)]);
-        last=JSON.stringify(lines);
+        ctx.ui.setWidget("osa",lines);
+        last=key;
       }
       if(worker && ctx.isIdle() && !dispatching && rows[0].pending.some(x=>x.state==="queued")) {
         const job=own(ctx,"claim");

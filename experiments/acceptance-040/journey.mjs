@@ -9,7 +9,7 @@ import {PtySession} from "../../.runtime/node_modules/@oh-my-pi/pi-natives/nativ
 
 const repo=resolve(import.meta.dir,"../.."), shell=process.argv[2], run="independent";
 if(process.argv[3]!=="isolated"){
-  const base=mkdtempSync(join(tmpdir(),"osa-review-"));
+  const base=mkdtempSync(join(resolve(process.env.OSA_REVIEW_ROOT || tmpdir()),"osa-review-"));
   console.error("Local evidence directory (retained):",base);
   process.exit(await Bun.spawn([process.execPath,import.meta.path,shell,"isolated"],{
     cwd:repo,stdout:"inherit",stderr:"inherit",
@@ -28,6 +28,15 @@ const call=(name,...args)=>invoke([shell,...ps(name,...args)]);
 const cli=(...args)=>JSON.parse(invoke(["node",join(repo,"demo/control.mjs"),"cli","run="+run,"ticket=","quiet=True",...args]));
 const a=()=>cli("show","T1"), b=()=>cli("show","T2");
 const terms=[];
+// A widget or notification may mention feedback even when the list omits it.
+// Match the list's project / presence columns and the action on the same T1 row.
+function assertFollowUp(screen,count){
+  const row=screen.match(/T1[ \t]+[^\r\n]{0,70}?layout[ \t]*\/[ \t]*offline[ \t]+练习页面布局[^\r\n]{0,90}/u)?.[0];
+  assert.ok(row,count+" tickets: missing T1 list row");
+  assert.match(row,/^T1[ \t]+历史已验收[ \t]*·[ \t]*1[ \t]*条反馈待处理/u);
+  assert.match(row,/\/osa reopen T1(?!\d)/u);
+  console.log("PASS "+count+" tickets: "+row.slice(0,row.indexOf("/osa reopen T1")+"/osa reopen T1".length));
+}
 async function open(role,id){
   const tty=new PtySession();
   let out="",ended=false;
@@ -128,8 +137,7 @@ try{
   assert(cli("history","T1").some(e=>e.action==="accept"&&e.detail.version==="V2"));
   r=await open("resume");
   const overview=await r.send("/osa list",s=>s.includes("T1")&&s.includes("T2")&&s.includes("T3"));
-  console.log("Overview after late feedback: accepted label",overview.includes("已验收"),
-    "mentions feedback",overview.includes("反馈"),"mentions withdrawal",overview.includes("撤下"));
+  assertFollowUp(overview,3);
   await r.send("/osa show T1","已撤下当前交付");
   await r.close();
   call("start","stop");
@@ -156,11 +164,12 @@ try{
   call("start","stop");
   for(let i=1;i<=6;i++) cli("new","research","后续调查 "+i);
   cli("feedback","T1","补充竖屏说明");
+  assert.equal(cli("list").length,9);
   assert.equal(a().delivery,null);
+  assert.equal(a().pending.length,0);
   r=await open("resume");
   const busy=await r.send("/osa list",s=>s.includes("练习页面布局")&&s.includes("后续调查"));
-  console.log("Busy overview: withdrawal",busy.includes("撤下"),"feedback",busy.includes("反馈"),
-    "T1 row",busy.match(/T1\s+layout\s+已验收[^\r\n]{0,75}/)?.[0]?.replace(/[\x00-\x1f]/g," "));
+  assertFollowUp(busy,9);
   await r.send("/osa show T1",s=>s.includes("已撤下当前交付")&&s.includes("补充竖屏说明"));
   await r.close();
   console.log("PASS details retain late feedback on the busy dashboard");
