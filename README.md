@@ -2,20 +2,22 @@
 
 用原生 OMP 终端协调多张长期工单。Router 统一查看任务，每个 Worker 独立对话和恢复。你可以直接给 Worker 答复、要求返工并验收指定版本。
 
-**本地 MVP 0.4.1 · 等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到包注册表。
+**本地 MVP 0.5.0 · 等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到包注册表。
 
-[产品 Backlog](docs/backlog.md) · [0.4.1 改动与验收](docs/releases/0.4.1/README.md) · [完整回归记录](docs/releases/0.4.1/verification.md)
+[产品 Backlog](docs/backlog.md) · [0.5.0 改动与验收](docs/releases/0.5.0/README.md) · [完整回归记录](docs/releases/0.5.0/verification.md)
 
-0.4.1 修复了[独立验收](docs/releases/m4/independent/README.md)发现的多单提示遗漏。列表会标明历史验收后的待处理反馈，面板也会提示未显示的待跟进数量。
+默认在重要分歧前提问。想先记录决定、稍后再做时，用 `hold-answer`。人工等待需要当前编号明确放行，技术阻塞可按新线索只读复评。升级前先退出旧版本并备份状态。
 
 ## 先体验，再接入真实项目
 
 1. [亲手验收，约 15 分钟](demo/README.md)。在仓库根目录用 PowerShell 7 运行 `.\demo\start.ps1 new -Run morning`。示例使用独立配置和本地脚本模型。可选[离线消息旅程](demo/channels.md)。
-2. [核对整体验收结果](docs/releases/m4/README.md)和[可复跑证据](docs/releases/m4/verification.md)。模型能力、真实平台认证和外发由使用环境另行验证。
+2. [核对 0.5.0 验收结果](docs/releases/0.5.0/README.md)和[可复跑证据](docs/releases/0.5.0/verification.md)。模型能力、真实平台认证和外发由使用环境另行验证。
 3. [准备运行环境](docs/runtime.md)，再按[使用手册](docs/usage.md)登记可信项目。真实模型可能产生费用。
 
 ## 迭代验收
 
+- [0.5.0 · 谨慎提问、人工等待、偏好与提醒](docs/releases/0.5.0/README.md)
+- [0.4.1 · 验收后的跟进提示](docs/releases/0.4.1/README.md)
 - [M1 · 本地双工单](docs/releases/m1/README.md)
 - [M2 · 决策与实施](docs/releases/m2/README.md)
 - [M3 · 恢复与交付](docs/releases/m3/README.md)

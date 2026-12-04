@@ -4,6 +4,16 @@ import {join,relative,resolve,isAbsolute} from "node:path";
 import {checkDir,inside,now,requireThat as must,text} from "./common.mjs";
 
 export const digest=bytes=>createHash("sha256").update(bytes).digest("hex");
+// Conservative brake for a few common contradictory instructions. Never infer
+// a choice, permission or release from wording. Adapters should send structured holds.
+export function asksToWait(value) {
+  if(typeof value!=="string") return false;
+  return value.split(/[，。！？、；,.!?;\n]/u).some(part=>{
+    const clause=part.trim().replace(/^(?:但(?:是)?|不过)?\s*(?:请)?(?:先|暂时|暂(?=不))?/u,"");
+    return /^(?:等一下|等等|等我(?:确认|通知|决定|放行)|(?:不要|别|不|停止)(?:做|改|修改|实施|执行|动手|开工|继续)|暂停(?:一下|实施|执行|工作|$|\s))/u.test(clause)
+      || /^(?:please\s+)?(?:wait|hold off|do not (?:implement|proceed|continue|start))\b/i.test(clause);
+  });
+}
 export function initWorkflow(db) {
   db.exec(`CREATE TABLE IF NOT EXISTS actions(
     action TEXT PRIMARY KEY,id TEXT NOT NULL,revision INTEGER NOT NULL,state TEXT NOT NULL,
@@ -32,6 +42,7 @@ export function complete(db,t,token) {
 }
 export function hydrate(t) {
   t.decisions ??=[]; t.feedback ??=[]; t.files ??=[]; t.question ??=null; t.delivery ??=null;
+  t.hold ??=null; t.block ??=null;
   return t;
 }
 export function fileTarget(t,name,home) {
@@ -57,6 +68,7 @@ export function fileTarget(t,name,home) {
 }
 const hashFile=path=>existsSync(path) ? digest(readFileSync(path)) : null;
 export function canWrite(api,t,name) {
+  must(!t.hold && !t.block,"人工等待或技术阻塞尚未解除");
   const target=fileTarget(t,name,api.home);
   must(api.effective(t).autonomy!=="plan" || t.planApproved,"需要先审核方案并明确批准");
   must(api.effective(t).writable && t.writable && t.files.includes(target.name),"没有该文件的写入授权");
@@ -114,6 +126,64 @@ export function workflow(api,op,p,a,t) {
   const detail=extra=>({...who,...extra});
   const notStopped=()=>must(!["accepted","stopped"].includes(t.phase),"该工单已结束，需本人明确重开");
   const store=(name,extra={})=>view(save(t,name,detail(extra)));
+  function hold(outcome,reason) {
+    t.hold=detail({id:"H"+(t.rev+1),at:now(),reason,outcome});
+    (t.holdNotes??=[]).push(t.hold);
+    t.planApproved=false;
+    t.revision++;
+    if(!["accepted","stopped"].includes(t.phase)) {
+      t.phase="paused";
+      t.delivery=null;
+    }
+    interrupt(db,t,outcome==="stale"?"原答复已过期，仍执行人工暂停":"人工暂停，等待明确放行");
+    return store("pause",{hold:t.hold,question:p.question});
+  }
+  if(op==="pause" && human) return hold("paused",p.text ? text(p.text,"暂停原因") : "操作者要求等待");
+  if(human && ["feedback","clue"].includes(op) && !["accepted","stopped"].includes(t.phase) && asksToWait(p.text)) {
+    const note=text(p.text,"等待要求");
+    t.feedback.push(detail({id:randomUUID(),text:note,at:now()}));
+    return hold("clarify",note);
+  }
+  if(op==="resume" && a.kind==="local") {
+    must(Object.keys(p).every(k=>["id","hold","queue"].includes(k)) &&
+      (p.queue===undefined || typeof p.queue==="boolean"),"放行只接受工单、等待编号和可选布尔 queue");
+    notStopped();
+    must(t.hold && p.hold===t.hold.id,"请先查看并匹配当前人工等待编号");
+    must(!t.handoff && !pending(db,t.id).length,"请先核对接续和未决动作");
+    const previous=t.hold;
+    t.lastRelease={hold:previous.id,notes:[...(t.lastRelease?.notes??[]),...(t.holdNotes??[previous])],at:now()};
+    t.holdNotes=[];
+    t.hold=null;
+    t.reason=null;
+    if(t.question) {
+      t.question={id:"Q"+(t.rev+1),text:t.question.text,number:0};
+      t.phase="waiting";t.reason="仍需明确答复";
+    } else if(t.block || p.queue===false) {
+      t.phase="paused";t.reason=t.block?"技术阻塞仍在，请提供新线索":"已解除人工等待，尚未派工";
+    } else {
+      t.phase="working";enqueue(db,t,"resume");
+    }
+    return store("resume",{hold:previous.id,queued:t.phase==="working"});
+  }
+  if(human && ["answer","confirm"].includes(op) && p.hold!==undefined) {
+    must(typeof p.hold==="boolean","hold 必须是布尔值");
+    if(p.hold) op="hold-"+op;
+  }
+  if(["confirm","hold-confirm"].includes(op))
+    must(Object.keys(p).every(k=>["id","question","hold"].includes(k)),"确认候选只接受当前编号，不能附加文字");
+  if(["hold-answer","hold-confirm"].includes(op) && human) {
+    const q=t.question,confirm=op==="hold-confirm";
+    const original=confirm ? p.question : text(p.text,"明确答复");
+    text(p.question,"问题或候选编号");
+    // Even a losing choice can carry a valid independent instruction to wait.
+    if(!q || p.question!==(confirm?q.id+"."+q.number:q.id) || (confirm && !q.candidate) ||
+      ["accepted","stopped"].includes(t.phase))
+      return hold("stale","未采纳过期选择，仍要求等待："+original);
+    const answer=detail({question:q.id,prompt:q.text,text:confirm?q.candidate:original,at:now(),
+      candidate:confirm?p.question:undefined,continue:false});
+    t.decisions.push(answer);t.question=null;
+    return hold("recorded","已记录选择，暂不继续："+answer.text);
+  }
   if(op==="restrict" && human) {
     t.writable=false;t.files=[];t.revision++;
     if(!["waiting","review","stopped","accepted"].includes(t.phase)) t.phase="paused";
@@ -124,7 +194,8 @@ export function workflow(api,op,p,a,t) {
     must(["accepted","stopped"].includes(t.phase),"只有已结束工单需要重开");
     t.revision++;t.delivery=null;t.writable=false;t.files=[];t.planApproved=false;
     if(t.question) t.question={id:"Q"+(t.rev+1),text:t.question.text,number:0};
-    t.phase=pending(db,t.id).length?"check":t.question?"waiting":"paused";
+    if(t.hold) t.hold={...t.hold,id:"H"+(t.rev+1)};
+    t.phase=pending(db,t.id).length?"check":t.hold?"paused":t.question?"waiting":"paused";
     t.reason="已重开，请核对后明确继续";
     return store("reopen");
   }
@@ -135,6 +206,32 @@ export function workflow(api,op,p,a,t) {
     return store("feedback",entry);
   }
   notStopped();
+  if(op==="block" && a.kind==="worker") {
+    must(t.phase==="working" && !t.hold && !t.question,"只能报告进行中工作的技术阻塞");
+    must(!pending(db,t.id).some(x=>x.state!=="running" || x.detail.path),"请先核对其他动作或反馈");
+    complete(db,t,a.token);
+    t.block={id:"B"+(t.rev+1),reason:text(p.text,"已尝试的办法和缺少的条件"),at:now()};
+    t.phase="paused";t.reason="技术阻塞，等待新线索";
+    return store("block",t.block);
+  }
+  if(op==="clue" && human) {
+    must(t.block && t.block.id===p.block,"请核对当前技术阻塞编号");
+    must(!t.hold && !t.question && !t.handoff && t.phase==="paused" && !pending(db,t.id).length,
+      "先处理人工等待、接续或未决动作，不能用线索放行");
+    t.block.clue=detail({text:text(p.text,"新线索"),at:now()});
+    t.block.reviewRevision=t.revision;
+    t.phase="working";t.reason="正在只读复评技术阻塞";
+    enqueue(db,t,"clue");
+    return store("clue",{block:p.block,text:t.block.clue.text});
+  }
+  if(op==="unblock" && a.kind==="worker") {
+    must(t.block?.clue && t.block.reviewRevision===t.revision && !t.hold && !t.question &&
+      t.phase==="working" && pending(db,t.id).some(x=>x.state==="running" &&
+        x.owner===a.token && x.detail.reason==="clue"),"只有当前线索的复评回合可解除技术阻塞");
+    const resolved={block:t.block.id,evidence:text(p.text,"已解除阻塞的依据")};
+    t.block=null;t.reason=null;
+    return store("unblock",resolved);
+  }
   if(op==="approve-plan" && a.kind==="local") {
     must(p.rev===t.rev && t.checkpoint,"请先查看最新方案和工单版本");
     t.planApproved=true;
@@ -149,22 +246,25 @@ export function workflow(api,op,p,a,t) {
     t.writable=true;t.revision++;
     return store("grant",{file});
   }
-  if(op==="pause" && human) {
-    t.delivery=null;
-    t.phase="paused";t.revision++;
-    interrupt(db,t,"用户暂停");
-    return store("pause");
-  }
   if(op==="feedback" && human) {
     t.planApproved=false;
     const entry=detail({id:randomUUID(),text:text(p.text,"反馈"),at:now()});
     t.feedback.push(entry);
     if(t.delivery) {t.delivery=null;t.phase="paused";t.reason="收到返工意见，请明确继续";}
-    if(t.phase==="working" && !t.question) enqueue(db,t,"feedback");
+    if(t.block && t.phase==="working") {
+      t.revision++;
+      t.phase="paused";
+      delete t.block.clue;
+      delete t.block.reviewRevision;
+      t.block.id="B"+(t.rev+1);
+      interrupt(db,t,"复评期间收到新反馈，核对后请按最新编号重新提供线索");
+    } else if(t.phase==="working" && !t.question && !t.hold) enqueue(db,t,"feedback");
     return store("feedback",entry);
   }
   if(op==="ask" && (a.kind==="worker" || a.kind==="local")) {
-    must(t.phase==="working" && !t.question,"仅进行中的工单可提问");
+    must(t.phase==="working" && !t.question && !t.hold,"仅进行中的工单可提问");
+    // A human decision may itself be needed to resolve a technical block.
+    // Keep the block until a fresh clue is checked, even after the answer.
     if(a.kind==="worker") complete(db,t,a.token);
     else must(!pending(db,t.id).some(x=>x.state==="running"),"当前回合尚未结束");
     db.query("UPDATE actions SET state='cancelled' WHERE id=? AND state='queued'").run(t.id);
@@ -180,15 +280,21 @@ export function workflow(api,op,p,a,t) {
   }
   if(["answer","confirm"].includes(op) && human) {
     const q=t.question;
-    must(q && t.phase==="waiting","问题已经失效或工单已暂停");
+    if(op==="answer" && asksToWait(p.text)) return hold("clarify","答复含等待要求，尚未采纳选择："+p.text);
+    must(q && !t.hold && t.phase==="waiting","问题已经失效或工单已暂停");
     const confirm=op==="confirm";
     must(p.question===(confirm?q.id+"."+q.number:q.id),"请核对最新问题和候选版本");
-    const answer=detail({question:q.id,prompt:q.text,text:text(confirm?q.candidate:p.text,"明确答复"),at:now()});
+    if(confirm && asksToWait(q.candidate)) return hold("clarify","候选含等待要求，尚未采纳选择："+q.candidate);
+    const answer=detail({question:q.id,prompt:q.text,text:text(confirm?q.candidate:p.text,"明确答复"),
+      candidate:confirm?p.question:undefined,continue:!t.block,at:now()});
     t.decisions.push(answer);t.question=null;t.phase="working";t.reason=null;
-    enqueue(db,t,"decision");
+    if(t.block) {t.phase="paused";t.reason="已答复，仍需提供技术线索复评";}
+    else enqueue(db,t,"decision");
     return store("answer",answer);
   }
   if(op==="run" && a.kind==="local") {
+    must(!t.hold,"仍有人工等待，请用 resume 和当前等待编号明确放行");
+    must(!t.block || t.question,"仍有技术阻塞，请用 clue 提供新线索");
     must(t.phase!=="review","先验收或反馈返工");
     must(!pending(db,t.id).length,"已有待办或未知结果，请先核对");
     t.reason=null;
@@ -201,16 +307,16 @@ export function workflow(api,op,p,a,t) {
   }
   if(op==="claim" && a.kind==="worker") {
     verify(t,a);
-    if(t.phase!=="working" || t.question) return null;
+    if(t.phase!=="working" || t.question || t.hold) return null;
     const rows=pending(db,t.id),job=rows.find(x=>x.state==="queued");
-    if(!job || rows.some(x=>x.state!=="queued")) return null;
+    if(!job || rows.some(x=>x.state!=="queued") || (t.block && job.detail.reason!=="clue")) return null;
     if(job.revision!==t.revision) {
       t.phase="paused";interrupt(db,t,"授权版本已变，重新评估");save(t,"stale");
       return null;
     }
     db.query("UPDATE actions SET state='running',owner=? WHERE action=?").run(a.token,job.action);
     return {action:job.action,id:t.id,goal:t.goal,mandate:t.mandate,guide:t.guide,decisions:t.decisions,
-      reason:job.detail,planApproved:!!t.planApproved,
+      reason:job.detail,block:t.block,lastRelease:t.lastRelease,clarifications:t.clarifications,planApproved:!!t.planApproved,
       feedback:t.feedback,files:t.writable && api.effective(t).writable?t.files:[],policy:api.effective(t),checkpoint:t.checkpoint};
   }
   if(op==="progress" && a.kind==="worker") {

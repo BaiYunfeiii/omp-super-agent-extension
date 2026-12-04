@@ -40,7 +40,7 @@ export async function withTerminals(script, setup, test) {
     if (origin) assert.match(origin, /^http:\/\/127\.0\.0\.1:\d+$/);
     writeFileSync(join(agent, "config.yml"), JSON.stringify({
       startup: { setupWizard: false, checkUpdate: false }, update: { auto: false }, task: { crossInstance: false },
-      composer: { predictions: false },
+      composer: { predictions: false }, spelling: { autocomplete: "off" },
     }));
     writeFileSync(join(agent, "models.yml"), JSON.stringify({ providers: {
       fixture: { api: "openai-completions", baseUrl: (origin ?? "http://127.0.0.1:1") + "/v1", apiKey: "local",
@@ -66,7 +66,7 @@ export async function withTerminals(script, setup, test) {
         args: ["--preload", guard, cli, ...(origin ? ["--tools","write"] : ["--offline"]),
           "--no-title", "--no-skills", "--no-rules", "--no-context-files", "--no-lsp",
           "--model", "fixture/unused", "--extension", extension, ...(resume ? ["--resume",resume] : [])],
-      }, (error, text) => { tail = (tail + (error || text)).slice(-2000); }).then(r => ended = r);
+      }, (error, text) => { tail = (tail + (error || text)).slice(-64000); }).then(r => ended = r);
       terminals.push({ tty, exit });
       async function mark(key) {
         const file = join(cwd, key);

@@ -3,6 +3,7 @@
 import {createHash,randomUUID} from "node:crypto";
 import {now,requireThat as must,text} from "./common.mjs";
 import {resolvePolicy} from "./policy.mjs";
+import {asksToWait} from "./workflow.mjs";
 
 export function initListener(db) {
   db.exec(`
@@ -108,17 +109,25 @@ function bind(api,c,to,id,origin=false) {
   return {id,to,origin:!!bound.origin,reply:!!bound.reply};
 }
 
+const directed=e=>["answer","restrict","pause","clue"].includes(e.kind) || e.restrict===true;
+
 function normalize(c,p) {
-  fields(p,["version","source","space","thread","eventId","actor","kind","text","type","data","question","id","restrict","clarify"]);
+  fields(p,["version","source","space","thread","eventId","actor","kind","text","type","data","question","id","restrict","clarify","hold","block"]);
   must(p.version===1,"仅支持 version 1");
   const to=address(c,p);
   fields(p.actor,["id","kind"]);
   must(["person","bot","system"].includes(p.actor.kind),"未知操作者类别");
-  must(["request","feedback","answer","restrict","event"].includes(p.kind),"未知事件 kind");
+  must(["request","feedback","answer","restrict","event","pause","clue"].includes(p.kind),"未知事件 kind");
   const e={...p,...to,eventId:key(p.eventId,"eventId"),actor:{id:key(p.actor.id,"actor.id"),kind:p.actor.kind}};
   if(p.kind==="event") e.type=key(p.type,"type");
-  if(p.text!==undefined || ["request","feedback","answer"].includes(p.kind)) text(p.text,"text");
+  if(p.text!==undefined || ["request","feedback","answer","clue"].includes(p.kind)) text(p.text,"text");
   if(p.kind==="answer") e.question=key(p.question,"question");
+  if(p.kind==="clue") e.block=key(p.block,"block");
+  else must(p.block===undefined,"只有 clue 可以指定 block");
+  if(p.hold!==undefined) {
+    must(p.kind==="answer","只有 answer 可以指定 hold，单独暂停请用 pause");
+    bool(p.hold);
+  }
   if(p.id!==undefined) e.id=key(p.id,"id");
   bool(p.restrict);
   bool(p.clarify);
@@ -127,10 +136,15 @@ function normalize(c,p) {
   return e;
 }
 
-function createFrom(api,c,e,goal,origin) {
+function createFrom(api,c,e,goal,origin,waitReason) {
   const t=api.create({project:c.project,goal,mandate:"只读调查。修改、发布或扩大范围需本机明确授权。"});
   bind(api,c,address(c,e),t.id,origin);
   api.log(t.id,"listener.created",{source:c.source,space:e.space,thread:e.thread,event:e.eventId,actor:e.actor});
+  if(t.hold) return {status:"paused",id:t.id,hold:t.hold.id};
+  if(waitReason) {
+    const held=api.run("pause",{id:t.id,text:waitReason},{kind:"local",actor:"operator",source:"resolve"});
+    return {status:"paused",id:t.id,hold:held.hold.id};
+  }
   api.queueRequest?.(t.id,c.source,e.eventId);
   return {status:"created",id:t.id};
 }
@@ -139,20 +153,41 @@ function deliver(api,e,id,operator,textOverride) {
   const t=api.get(id);
   const restrict=e.kind==="restrict" || e.restrict===true;
   if(restrict) api.run("restrict",{id},actor);
+  if(!e.hold && !["accepted","stopped"].includes(t.phase) && asksToWait(e.text)) {
+    const op=["feedback","request","clue"].includes(e.kind)?"feedback":"pause";
+    const paused=api.run(op,{id,text:e.text},actor);
+    return {status:"paused",id,hold:paused.hold.id,restricted:restrict};
+  }
   if(e.kind==="restrict") return {status:"restricted",id};
-  if(e.kind==="answer") {
+  if(e.kind==="answer" && !e.hold) {
     if(t.question?.id!==e.question) return {status:"stale",id,restricted:restrict};
+    if(t.hold) return {status:"blocked",id,restricted:restrict,reason:"人工等待只能由本机明确解除"};
   }
   // Preserve a valid restriction even if the accompanying choice cannot be applied.
   // Roll back just the attempted delivery and expose it for local reconciliation.
   const answer=e.kind==="answer";
   try {
-    api.db.transaction(()=>api.run(answer?"answer":"feedback",
-      {id,...(answer?{question:e.question}:{}),text:textOverride ?? e.text},actor))();
+    return api.db.transaction(()=>{
+      if(e.kind==="pause") {
+        const paused=api.run("pause",{id,text:e.text ?? "外部操作者要求暂停"},actor);
+        return {status:"paused",id,hold:paused.hold.id,restricted:restrict};
+      }
+      if(e.kind==="clue") {
+        api.run("clue",{id,block:e.block,text:e.text},actor);
+        return {status:"clue",id,restricted:restrict};
+      }
+      if(answer && e.hold) {
+        // Even if the choice has expired, the independent hold still applies.
+        const held=api.run("hold-answer",{id,question:e.question,text:e.text},actor);
+        return {status:held.hold.outcome==="recorded"?"held":"stale",id,hold:held.hold.id,restricted:restrict};
+      }
+      api.run(answer?"answer":"feedback",
+        {id,...(answer?{question:e.question}:{}),text:textOverride ?? e.text},actor);
+      return {status:answer?"answered":"forwarded",id,restricted:restrict};
+    })();
   } catch(error) {
     return {status:"blocked",id,restricted:restrict,reason:String(error.message).slice(0,400)};
   }
-  return {status:answer?"answered":"forwarded",id,restricted:restrict};
 }
 function route(api,c,e) {
   const candidates=related(api.db,e);
@@ -176,7 +211,7 @@ function route(api,c,e) {
   if(e.clarify || (!e.id && candidates.length>1)) return {status:"clarify",candidates};
   const id=e.id ?? candidates[0];
   if(id) return deliver(api,e,id);
-  if(e.kind==="request" && !e.restrict) return createFrom(api,c,e,e.text,true);
+  if(e.kind==="request" && !e.restrict && !asksToWait(e.text)) return createFrom(api,c,e,e.text,true);
   return {status:"clarify",candidates};
 }
 
@@ -190,8 +225,11 @@ function ingest(api,p) {
     return {...prior,receiptId:old.receipt,duplicate:true};
   }
   const receiptId=randomUUID(),result=route(api,c,e);
-  if(["created","answered"].includes(result.status) && !e.restrict && e.kind!=="event" &&
-    api.effective(api.get(result.id)).wake==="explicit") result.wakeCandidate=result.id;
+  if(["created","answered"].includes(result.status) && !e.restrict && e.kind!=="event") {
+    const ticket=api.get(result.id);
+    if(!ticket.hold && !ticket.block && api.effective(ticket).wake==="explicit")
+      result.wakeCandidate=result.id;
+  }
   db.query("INSERT INTO inbound VALUES (?,?,?,?,?,?,?)")
     .run(receiptId,c.source,e.space,e.eventId,payload,JSON.stringify(result),now());
   return {...result,receiptId,duplicate:false};
@@ -210,18 +248,30 @@ function resolveEvent(api,p) {
     const to=address(c,e);
     const combined=(e.text ?? e.type ?? e.kind)+"\n本机澄清："+note;
     if(p.create) {
-      must(!["answer","restrict"].includes(e.kind) && !e.restrict,"答复或撤权必须明确原工单");
-      result=createFrom(api,c,e,combined,true);
+      must(!directed(e),"控制消息或线索必须明确原工单");
+      result=createFrom(api,c,e,combined,true,asksToWait(note)?note:undefined);
     } else {
       const id=key(p.id,"id");
-      if(e.kind==="answer" || e.kind==="restrict" || e.restrict)
-        must(e.actor.kind==="person" && c.actors.includes(e.actor.id),"原操作者无权答复或撤权");
-      bind(api,c,to,id);
-      result=deliver(api,e,id,"local-operator",combined);
-      api.log(id,"listener.resolved",{receiptId:row.receipt,note,original:e});
+      if(directed(e)) {
+        must(e.actor.kind==="person" && c.actors.includes(e.actor.id),"原操作者无权处理此操作");
+        must((!e.id || e.id===id) && related(db,to).includes(id),"请核对原消息指向并先绑定目标工单");
+        // Choosing the destination does not change the sender or their actual words.
+        result=deliver(api,e,id);
+      } else {
+        bind(api,c,to,id);
+        result=deliver(api,e,id,"local-operator",combined);
+      }
+      if(asksToWait(note)) {
+        // Same transaction as resolution. No worker can claim an intervening wake.
+        const held=api.run("pause",{id,text:note},{kind:"local",actor:"operator",source:"resolve"});
+        result={...result,status:"paused",hold:held.hold.id};
+      }
+      const ticket=api.get(id);
+      (ticket.clarifications??=[]).push({receiptId:row.receipt,note,source:e.source,event:e.eventId});
+      api.save(ticket,"listener.resolved",{receiptId:row.receipt,note,original:e});
     }
   }
-  must(result.status!=="blocked","未能投递，请核对工单状态后重试");
+  must(result.status!=="blocked" || directed(e),"未能投递，请核对工单状态后重试");
   const final={...result,resolved:true,note,previous:prior.status};
   db.query("UPDATE inbound SET result=? WHERE receipt=?").run(JSON.stringify(final),row.receipt);
   return {...final,receiptId:row.receipt};
@@ -239,7 +289,7 @@ function destination(api,t) {
 function current(api,row) {
   const t=api.get(row.id),m=JSON.parse(row.message);
   if(canonical(destination(api,t))!==canonical(m.to)) return false;
-  if(m.question) return t.question?.id===m.question;
+  if(m.question) return !t.hold && t.question?.id===m.question;
   if(m.version!=null)
     return ["review","accepted"].includes(t.phase) && t.delivery?.version===m.version && t.delivery?.digest===m.digest;
   return true;
@@ -273,7 +323,7 @@ export function onTicketChange(api,t,action) {
     api.db.query("UPDATE threads SET reply=0 WHERE id=?").run(t.id);
   refresh(api,null,t.id);
   // Keep direct conversations local. Only an operator can submit reviewed free text.
-  if(action==="ask" && t.question)
+  if(["ask","resume"].includes(action) && t.question && !t.hold)
     enqueue(api,t,{question:t.question.id,text:t.id+" 有待答问题 "+t.question.id+"，请在原工单核对内容。"});
   if(action==="report" && t.delivery)
     enqueue(api,t,{version:t.delivery.version,digest:t.delivery.digest,

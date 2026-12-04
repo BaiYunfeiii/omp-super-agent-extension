@@ -4,12 +4,14 @@ import {interrupt} from "./workflow.mjs";
 
 export const userName=()=>process.env.OSA_USER || "default";
 
-// Ordinary preferences are pinned. A live restriction can only narrow them.
+// Ordinary preferences are pinned. Restrictions can narrow them. Asking guidance
+// is advice, read live so a withdrawn exception disappears on the next lookup.
 export function effectivePolicy(db,t) {
   return limited(t.policy?.values,resolvePolicy(db,t).values);
 }
 function limited(snapshot,current) {
   const values={...defaults,...snapshot};
+  values.askGuidance=current.askGuidance;
   if(!current.writable || values.workspace==="readonly") values.writable=false;
   if(current.reply!=="origin") values.reply="local";
   return values;
@@ -68,7 +70,9 @@ export function preferences(api,op,input) {
   if(op!=="policy.show") {
     for(const item of r.affected) {
       const t=api.get(item.id);
-      const fields=p.scope==="ticket" ? r.changedFields : item.tightened;
+      const fields=p.scope==="ticket" ? r.changedFields.filter(k=>k!=="askGuidance") : item.tightened;
+      item.liveFields=item.before.values.askGuidance!==item.after.values.askGuidance ||
+        item.before.sources.askGuidance!==item.after.sources.askGuidance ? ["askGuidance"] : [];
       const change=plan(t,item.before,item.after,fields);
       Object.assign(item,change);
       if(op!=="policy.preview" && fields.length) update(api,t,change);

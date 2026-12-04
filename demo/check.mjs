@@ -2,7 +2,7 @@
 import assert from "node:assert/strict";
 import {randomUUID} from "node:crypto";
 import {join,resolve} from "node:path";
-import {readFileSync,mkdtempSync,rmSync} from "node:fs";
+import {existsSync,readFileSync,mkdtempSync,rmSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {stripVTControlCharacters} from "node:util";
 import {PtySession} from "../.runtime/node_modules/@oh-my-pi/pi-natives/native/index.js";
@@ -75,7 +75,14 @@ try {
   r.send("/osa run T2");
   await b.wait("research report",()=>show("T2").phase==="review");
   await r.close();
-  a.send("/osa answer T1 "+show("T1").question.id+" 全屏");
+  a.send("/osa hold-answer T1 "+show("T1").question.id+" 全屏");
+  await a.wait("choice held",()=>!!show("T1").hold);
+  const held=show("T1");
+  assert.equal(held.decisions.at(-1).text,"全屏");
+  assert.equal(held.pending.length,0);
+  assert.ok(!existsSync(join(held.dir,"layout.txt")));
+  console.log("PASS choice recorded while Router offline, no wake or file until release");
+  a.send("/osa resume T1 "+held.hold.id);
   await a.wait("layout delivery",()=>show("T1").phase==="review");
   const t=show("T1");
   assert.match(readFileSync(join(t.dir,"layout.txt"),"utf8"),/全屏/);

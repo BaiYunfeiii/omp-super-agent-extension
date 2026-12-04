@@ -51,11 +51,20 @@ Set-Location 'E:\home\yfbai\Workspaces\yunfei-daily\omp-super-agent-extension'
 
 ## 2 · 关闭 Router，直接找 Worker
 
-在 **R** 输入 `/quit`。保持 A 和 B 打开。在 **A** 输入 `/osa show T1`。复制界面给出的“明确答复”命令，将末尾的“你的选择”替换为“全屏”。下面的 Q7 仅示意，请用实际问题编号。
+在 **R** 输入 `/quit`。保持 A 和 B 打开。在 **A** 输入 `/osa show T1`。先选全屏，但暂时不让它写样稿。下面的 Q7 和 H9 都是示例，请替换成终端显示的实际编号。
 
 ```text
-/osa answer T1 Q7 全屏
+/osa hold-answer T1 Q7 全屏
+/osa show T1
 ```
+
+**看什么**　选择已保存，T1 显示人工等待，没有实施待办。此时即使已有文件授权，样稿也没有生成。你可以先去 B 看调查报告。准备继续时，在 A 使用当前 H 编号明确放行。
+
+```text
+/osa resume T1 H9
+```
+
+如果以后想答复后立即推进，可直接用 `/osa answer T1 Q7 全屏`。两条路径任选其一。
 
 等 A 报告交付。在 **R** 的 PowerShell 中找到成果。这里会打印文件的真实内容。
 

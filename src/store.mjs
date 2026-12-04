@@ -2,7 +2,7 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import {hydrate,initWorkflow,workflow,controlledWrite,interrupt,pending} from "./workflow.mjs";
+import {hydrate,initWorkflow,workflow,controlledWrite,interrupt,pending,asksToWait} from "./workflow.mjs";
 import {deliver,prepareTicket} from "./delivery.mjs";
 import {captureDelivery,isGit,verifyWorkspace} from "./workspace.mjs";
 import {initPolicy,resolvePolicy} from "./policy.mjs";
@@ -80,9 +80,12 @@ export function openStore(home=dataHome()) {
     const t={id,project,user,policy,root:pr.root,dir,dirIdentity:identity(dir),guide:config.guide,
       plan:{root:dir,mode,base:p.base??config.base,branchPrefix:p.branchPrefix??config.branchPrefix},investigation:p.investigation===true,
       goal:text(p.goal,"目标"),mandate:text(p.mandate || "只读调查","授权"),writable:false,
-      revision:1,rev:1,phase:"open",session:null,assignments:[],created:now(),updated:now()};
+      revision:1,rev:1,phase:"open",hold:null,block:null,session:null,assignments:[],created:now(),updated:now()};
     db.query("INSERT INTO tickets VALUES (?,?)").run(id,JSON.stringify(t));
     log(id,"create",{goal:t.goal,mandate:t.mandate,dir,policy});
+    if(asksToWait(t.goal) || asksToWait(t.mandate))
+      workflow(api,"pause",{id,text:asksToWait(t.goal)?t.goal:t.mandate},
+        {kind:"local",actor:"caution",source:"intake"},hydrate(t));
     return t;
   }
   function verify(t,a) {
@@ -128,7 +131,7 @@ export function openStore(home=dataHome()) {
     if(a.binding) verify(t,a.binding);
     if(a.kind==="worker") {
       verify(t,a);
-      must(["show","history","pulse","ask","claim","progress","report","turnEnd"].includes(op),"Worker 无权执行");
+      must(["show","history","pulse","ask","block","unblock","claim","progress","report","turnEnd"].includes(op),"Worker 无权执行");
     }
     if(op==="show") return view(t);
     if(op==="reconcile" && human && !a.binding) return reconcile(api,t,p);
@@ -243,7 +246,7 @@ export function openStore(home=dataHome()) {
       must(file && existsSync(file),"原会话文件缺失，请查看 history");
       const messages=readFileSync(file,"utf8").split(/\r?\n/).filter(Boolean).map(line=>JSON.parse(line))
         .filter(e=>["user","assistant"].includes(e.message?.role))
-        .map(({message:m})=>({role:m.role,text:typeof m.content==="string"?m.content:
+        .map(({message:m})=>({role:m.role,attribution:m.attribution,text:typeof m.content==="string"?m.content:
           (m.content??[]).filter(c=>c.type==="text").map(c=>c.text).join("\n")}))
         .filter(m=>m.text);
       return {id:t.id,session:t.session.id,messages:messages.slice(-30)};
@@ -271,5 +274,24 @@ export function openStore(home=dataHome()) {
     return transact(op,p,a);
   }
   const api={db,home,run,get,all,create,save,log,owner,verify,view,effective,suspendSource,queueRequest,close:()=>db.close()};
+  // 0.4.x represented an operator pause only in history. Later restrictions and
+  // reconciliation can replace the reason, so do not infer intent from that string.
+  db.transaction(()=>{
+    if(db.query("PRAGMA user_version").get().user_version>=1) return;
+    for(const row of db.query(`SELECT id FROM tickets WHERE json_type(data,'$.hold') IS NULL`).all()) {
+      const last=db.query(`SELECT action,time,detail FROM history WHERE id=? AND
+        action IN ('pause','run','resume-wait','report','accept') ORDER BY seq DESC LIMIT 1`).get(row.id);
+      if(last?.action!=="pause") continue;
+      const t=get(row.id);
+      const {actor,source}=JSON.parse(last.detail);
+      t.hold={id:"H"+(t.rev+1),actor,source:source || "legacy",at:last.time,
+        reason:"升级前曾明确暂停，未找到后续放行记录",outcome:"paused"};
+      t.revision++;
+      if(!["stopped","accepted","check"].includes(t.phase)) t.phase="paused";
+      interrupt(db,t,t.hold.reason);
+      save(t,"migrate-hold",{hold:t.hold});
+    }
+    db.exec("PRAGMA user_version=1");
+  }).immediate();
   return api;
 }

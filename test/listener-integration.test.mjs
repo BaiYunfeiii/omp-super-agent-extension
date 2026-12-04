@@ -12,6 +12,10 @@ const event={version:1,source,space:"group",thread:"returns",eventId:"e1",
   actor:{id:"me",kind:"person"},kind:"request",text:"调查订单取消后仍能打开的问题"};
 const run=(op,p={})=>store.run(op,p);
 const listen=(op,p={})=>run("listener."+op,p);
+function prepareManualReport(id) {
+  run("pause",{id});
+  run("resume",{id,hold:run("show",{id}).hold.id,queue:false});
+}
 function configure(patch) {
   const p={scope:"project",project,patch};
   const preview=run("policy.preview",p);
@@ -99,7 +103,7 @@ test("M4/S8 report notices stay on the original thread; unknown delivery require
   listen("bind",{id,source:"board",space:"private",thread:"card-1"});
   const file="findings.txt";
   writeFileSync(join(root,file),"private evidence");
-  run("pause",{id});
+  prepareManualReport(id);
   run("report",{id,summary:"private summary",checks:"checked locally",files:[file]});
   expect(listen("pull",{source:"board"}).messages).toEqual([]);
   const [m]=listen("pull",{source}).messages;
@@ -127,7 +131,7 @@ test("M4/S3 policy withdrawal cancels a queued message even if later relaxed",()
 
 test("S6 post-acceptance feedback preserves history, withdraws notice and requires explicit reopen",()=>{
   const {id}=listen("ingest",event);
-  run("pause",{id});
+  prepareManualReport(id);
   run("report",{id,summary:"result",checks:"manual review"});
   run("accept",{id,version:"V1"});
   const response=listen("ingest",{...event,eventId:"rework",kind:"feedback",text:"补充移动端"});
@@ -149,7 +153,7 @@ test("S6 post-acceptance feedback preserves history, withdraws notice and requir
 
 test("S6/S8 an accepted delivery withdrawn after a file change is not new feedback",()=>{
   const {id}=listen("ingest",event);
-  run("pause",{id});
+  prepareManualReport(id);
   const file="report.txt";
   writeFileSync(join(root,file),"reviewed");
   run("report",{id,summary:"result",checks:"manual review",files:[file]});
@@ -173,7 +177,7 @@ test("automatic acceptance and manual acceptance use the same label",()=>{
 
 test("S8 pre-send check notices changes to a delivered file without ticket edits",()=>{
   const {id}=listen("ingest",event);
-  run("pause",{id});
+  prepareManualReport(id);
   const path=join(root,"report.txt");
   writeFileSync(path,"reviewed");
   run("report",{id,summary:"result",checks:"checked",files:["report.txt"]});

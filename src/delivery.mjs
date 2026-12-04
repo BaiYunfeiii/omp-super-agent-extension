@@ -44,6 +44,7 @@ function requireReady(api,op,p,a,t) {
         "交付目录仍与 "+other.id+" 的占用重叠，请先核对写者");
   }
   must(!t.question,"还有待答问题，不可交付");
+  must(!t.hold && !t.block,"仍有人工等待或技术阻塞，不可交付或验收");
   const remaining=t.feedback.filter(f=>!f.addressedBy).map(f=>f.id);
   const active=pending(db,t.id);
   if(op==="accept") {

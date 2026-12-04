@@ -7,7 +7,7 @@ import {digest,pending,interrupt,fileTarget} from "./workflow.mjs";
 
 export function inspectUnknown(api,id) {
   const t=api.get(id);
-  return {id,rev:t.rev,dir:t.dir,question:t.question,reason:t.reason,
+  return {id,rev:t.rev,dir:t.dir,question:t.question,hold:t.hold,block:t.block,reason:t.reason,
     candidate:t.handoff?.candidate,actions:pending(api.db,id).map(job=>{
       if (!job.detail.path) return job;
       try {
@@ -47,6 +47,7 @@ export function previewHandoff(api,id) {
   must(!t.handoff,"已有接续申请，请先完成或核对撤回");
   return {id,rev:t.rev,previous:t.session,dir:t.dir,goal:t.goal,mandate:t.mandate,
     writable:t.writable && api.effective(t).writable,files:t.files,question:t.question,decisions:t.decisions,
+    hold:t.hold,block:t.block,holdNotes:t.holdNotes,lastRelease:t.lastRelease,clarifications:t.clarifications,
     checkpoint:t.checkpoint,pending:pending(api.db,id),...proof(api,t)};
 }
 
@@ -77,7 +78,8 @@ export function bindCandidate(api,t,a) {
   api.save(t,"candidate",{candidate:h.candidate});
   const input={id:t.id,goal:t.goal,previous:h.previous.id,authorization:t.mandate,
     effectiveWriteFiles:t.writable && api.effective(t).writable?t.files:[],dir:t.dir,digest:h.digest,
-    decisions:t.decisions,question:t.question,feedback:t.feedback,checkpoint:t.checkpoint,
+    decisions:t.decisions,question:t.question,hold:t.hold,block:t.block,feedback:t.feedback,checkpoint:t.checkpoint,
+    holdNotes:t.holdNotes,lastRelease:t.lastRelease,clarifications:t.clarifications,
     phase:t.phase,reason:t.reason,unknown:pending(api.db,t.id).filter(x=>x.state==="check"),
     instruction:"仅接收交接事实，不执行、不重发、不解除等待。只用一句话确认收到。"};
   return {handoffInput:"OSA_HANDOFF "+JSON.stringify(input)};
@@ -129,14 +131,15 @@ export function reconcile(api,t,p) {
   must(["done","cancel","retry","pause"].includes(p.result),"请选择 done、cancel、retry 或 pause");
   const duringStop=t.phase==="stopped";
   if(p.result==="retry") {
-    must(!duringStop && !t.question && !t.handoff && pending(api.db,t.id).length===1,"先核对其余动作、限制和问题");
+    must(!duringStop && !t.question && !t.handoff && !t.hold && !t.block &&
+      pending(api.db,t.id).length===1,"先核对其余动作、限制和问题");
     must(!job.detail.path || (t.writable && api.effective(t).writable && t.files.includes(job.detail.path)),
       "原写入权限已失效，请保留暂停或取消旧动作，重新授权后再执行");
   }
   if(p.result!=="pause") api.db.query("UPDATE actions SET state=? WHERE action=? AND state='check'")
     .run(p.result==="done"?"done":"cancelled",job.action);
   const remaining=pending(api.db,t.id);
-  t.phase=duringStop?"stopped":remaining.length?"check":t.question?"waiting":"paused";
+  t.phase=duringStop?"stopped":remaining.length?"check":t.hold?"paused":t.question?"waiting":"paused";
   t.reason="已记录核对依据："+evidence;
   if(p.result==="retry") {
     t.phase="working";

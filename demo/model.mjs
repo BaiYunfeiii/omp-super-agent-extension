@@ -37,7 +37,7 @@ function respond({messages=[],tools=[]}) {
     return report("只读调查示例：建议先对比安静与噪声环境下的音高曲线，记录抖动和采样间隔。",
       "仅演示报告流转，未采集音频、修改文件或执行算法测试。",[],t);
   const answer=t.decisions?.at(-1)?.text;
-  if(!answer) return tool("ask","练习页采用哪种布局？A 全屏，B 保留侧栏。请选一种，也可以附加说明。");
+  if(!answer) return tool("ask","练习页要突出练习内容，我建议 A 全屏，代价是切换页面时要先退出。B 保留侧栏，切换方便但占用空间。你倾向哪种？样稿尚未写入，正在等你决定。");
   if(!t.files?.includes("layout.txt"))
     return tool("ask","已记录方案。请先在 Router 授权本工单写入 layout.txt，再明确答复布局选择。");
   const feedback=(t.feedback??[]).map(f=>"反馈："+f.text);

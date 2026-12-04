@@ -35,7 +35,7 @@ beforeEach(()=>{
   initPolicy(db);
   initListener(db);
   api={
-    db,log:()=>{},effective:t=>resolvePolicy(db,t).values,
+    db,save,log:()=>{},effective:t=>resolvePolicy(db,t).values,
     all:()=>db.query("SELECT data FROM tickets").all().map(r=>JSON.parse(r.data)),
     get:id=>JSON.parse(db.query("SELECT data FROM tickets WHERE id=?").get(id).data),
     create:({goal,mandate})=>{

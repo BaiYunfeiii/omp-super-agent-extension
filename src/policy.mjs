@@ -13,9 +13,11 @@ export const policyChoices = Object.freeze({
   wake: ["manual", "explicit"],
   writable: [true, false],
 });
-export const defaults = Object.freeze(Object.fromEntries(
-  Object.entries(policyChoices).map(([name, choices]) => [name, choices[0]]),
-));
+const guidanceLimit = 2000;
+export const defaults = Object.freeze({
+  ...Object.fromEntries(Object.entries(policyChoices).map(([name, choices]) => [name, choices[0]])),
+  askGuidance: "",
+});
 
 export function initPolicy(db) {
   db.exec(`
@@ -46,8 +48,15 @@ function patch(base, changes) {
     throw Error("patch 需要至少一个策略字段，传 null 可恢复该字段继承");
   const next = { ...base };
   for (const [key, value] of Object.entries(changes)) {
-    if (!Object.hasOwn(policyChoices, key)) throw Error("未知策略字段 " + key);
+    if (!Object.hasOwn(defaults, key)) throw Error("未知策略字段 " + key);
     if (value === null) delete next[key];
+    else if (key === "askGuidance") {
+      // Empty text explicitly restores caution here. Null removes this layer.
+      if (typeof value !== "string" || [...value].length > guidanceLimit ||
+          /[\x00-\x08\x0b\x0c\x0e-\x1f\x7f-\x9f]/.test(value))
+        throw Error("askGuidance 需要不超过 "+guidanceLimit+" 个字符的普通文本");
+      next[key] = value.trim();
+    }
     else if (policyChoices[key].includes(value)) next[key] = value;
     else throw Error("无效策略 " + key + "，可选 " + policyChoices[key].join(", "));
   }
@@ -112,7 +121,8 @@ export function policyCommand(db, op, p = {}) {
   const {context, snapshot} = contextForCommand(db,p);
   const version = currentVersion(db);
   const before = resolve(db,context,version);
-  if (op === "policy.show") return { ...before, snapshot, choices:policyChoices };
+  if (op === "policy.show") return { ...before, snapshot, choices:policyChoices,
+    textFields:{askGuidance:{maxLength:guidanceLimit,live:true}} };
   const preview = op === "policy.preview";
   if (!preview && op !== "policy.apply" && op !== "policy.undo") throw Error("未知策略命令 " + op);
   if ((!preview || p.expectedVersion !== undefined) && p.expectedVersion !== version)

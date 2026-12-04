@@ -14,7 +14,7 @@ const report=join(repo,".runtime/verification.md");
 const env={...process.env,OSA_TEST_LINKS:"1",OSA_DEMO_ROOT:scratch,OSA_REVIEW_ROOT:scratch,NO_COLOR:"1"};
 for(const k of ["OSA_USER","OSA_HOME","OSA_ROLE","OSA_TOKEN","OSA_OMP_CLI","OSA_TICKET","OSA_LAUNCHER"]) delete env[k];
 const hash=createHash("sha256");
-for(const path of ["index.ts","package.json","bin","src","skills","rules","agents","examples","demo","test","scripts","experiments/acceptance-040/journey.mjs"]) add(path);
+for(const path of ["index.ts","package.json","bin","src","skills","rules","agents","examples","demo","test","scripts","experiments/acceptance-040/journey.mjs","experiments/terminal/fixture.mjs"]) add(path);
 function add(path) {
   if(statSync(join(repo,path)).isDirectory()) {
     for(const name of readdirSync(join(repo,path)).sort()) add(path+"/"+name);
@@ -50,6 +50,9 @@ try {
     ["terminal-m3","M3 损坏接续"],["helper","临时助手隔离与重派"],["interruption","中断后人工核对"],
     ["upgrade","M1 数据升级"]]) run(title,bun,["test/"+name+".mjs"]);
   run("单任务助手隔离",bun,["test/helper.mjs","--single"]);
+  run("谨慎提示、人工放行与技术复评",bun,["test/intervention.mjs"]);
+  run("升级时保留旧人工暂停",bun,["test/hold-upgrade.mjs"]);
+  run("验收后反馈提醒",bun,["test/alert-terminal.mjs",join(repo,".runtime/node_modules")]);
   run("双工单人工旅程的自动复跑",bun,["demo/check.mjs",pwsh]);
   run("验收后反馈与九单总览",bun,["experiments/acceptance-040/journey.mjs",pwsh]);
   const ps=(title,file,...args)=>run(title,pwsh,["-NoProfile","-File","demo/"+file+".ps1",...args,"-Run","verify"]);
