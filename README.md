@@ -4,6 +4,8 @@
 
 **本地 MVP 0.4.0 · M1–M4 已实现，等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到公共仓库或包注册表。
 
+[独立验收结论为有条件通过](docs/releases/m4/independent/README.md)。多单时，验收后收到新反馈的工单可能仍只显示“已验收”。请用 `/osa show 工单号` 核对当前交付和待处理反馈。
+
 ## 先体验，再接入真实项目
 
 1. [亲手验收，约 15 分钟](demo/README.md)。在仓库根目录用 PowerShell 7 运行 `.\demo\start.ps1 new -Run morning`。示例使用独立配置和本地脚本模型。可选[离线消息旅程](demo/channels.md)。

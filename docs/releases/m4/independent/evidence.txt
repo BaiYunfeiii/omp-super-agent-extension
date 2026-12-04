@@ -1,0 +1,68 @@
+独立旅程标准输出（省去本机临时路径，末尾列表行去除终端边框）
+2026-12-04T01:26:16.077Z
+R /osa new layout 练习页面布局
+R /osa new research 调查音高抖动
+R /osa grant T1 layout.txt
+R /osa list
+R /osa run T1
+R /osa run T2
+R /osa list
+T1 /osa show T1
+T1 我想选侧栏，可以吗？
+T1 /osa answer T1 Q9999 侧栏
+PASS waiting + review, no draft, chat and mistyped answer leave question open
+T1 /osa answer T1 Q7 全屏
+R /osa show T1
+R /osa show T2
+PASS Router offline decision, actual draft and both V1 prompts
+R /osa feedback T1 请保留暂停按钮
+R /osa run T1
+R /osa show T1
+R /osa accept T1 V1
+T1 /osa show T1
+PASS obsolete V1 refused, A offline while B online, same A session and V2 on reopening
+R /osa accept T1 V2
+R /osa accept T2 V1
+R /osa list
+PASS offline replay, unchanged post, 3 tickets, saved report
+- [x] 两张主工单使用独立的会话和目录
+- [x] 布局选择由 Worker 终端直接记录
+- [x] 布局工单已返工并验收新版
+- [x] 只读调查单已验收，仍无写入授权
+- [x] 样稿仍与最后一次受控写入的摘要一致
+- [x] 布局 Worker 至少打开两次，沿用原会话
+- [x] 可选渠道只有一条已核对回帖和一次有效决定
+- [x] 演示模型已停止
+After late feedback: accepted delivery null reason 验收后收到新反馈。历史验收保留，已撤下当前交付。继续工作请明确 reopen
+R /osa list
+Overview after late feedback: accepted label true mentions feedback true mentions withdrawal true
+R /osa show T1
+PASS V2 acceptance retained in history, explicit reopen paused with no write grant, T2 still accepted
+T1 /osa show T1
+PASS offline queue resumed on Worker open, V3 contains new feedback, distinct V2/V3 acceptances
+R /osa list
+Busy overview: withdrawal false feedback false T1 row T1  layout  已验收 / offline  练习页面布局  请查看历史，继续需明确 reopen
+R /osa show T1
+PASS details retain late feedback on the busy dashboard
+
+独立重跑 scripts/verify.mjs 的报告摘录（仅保留时间、指纹、分组、计数和结论）
+运行时间 2026/12/4 09:24:47（香港）
+产品、演示和检查脚本的 SHA-256 为 `2d51caeec5b23f9dd23171a6d6e79d5632395c996fd66294ecf9aff7cd4ae763`。计算范围见[运行器](../../../scripts/verify.mjs)。
+## 存储、工作区、策略和消息 · 通过
+ 54 pass
+ 0 fail
+ 371 expect() calls
+## PowerShell 中文输入与人工报告 · 通过
+## M1 独立终端 · 通过
+## M2 决策与文件授权 · 通过
+## M3 损坏接续 · 通过
+## 临时助手隔离与重派 · 通过
+## 中断后人工核对 · 通过
+## M1 数据升级 · 通过
+## 单任务助手隔离 · 通过
+## 双工单人工旅程的自动复跑 · 通过
+## 准备独立渠道演示 · 通过
+## 停止模型并保留状态 · 通过
+## 离线渠道收发和回执核对 · 通过
+## 重放渠道旅程 · 通过
+全部命令通过，没有跳过上述检查。
