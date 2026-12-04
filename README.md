@@ -30,6 +30,7 @@
 | 系统怎样工作，为什么这样设计，什么情况下重新考虑 | [总体技术方案与架构决策](docs/architecture.md) |
 | Router、Worker、工单、会话和授权分别指什么 | [术语](GLOSSARY.md) |
 | 用户偏好、项目流程、单次授权如何组合 | [协作策略与默认值](docs/policy.md) |
+| 哪些决定要先问人，如何逐步减少打扰 | [DSH 提问机制研究与个人策略建议](docs/research/human-intervention.md) |
 | 消息怎样收发、进程怎样恢复、哪些条件必须由程序检查 | [通信、状态与恢复](docs/reliability.md) |
 | 怎么判断产品行为符合设计 | [长期验收场景](docs/verification.md) |
 | 设计原则、双评审、每轮文档回写与独立复核 | [仓库协作](AGENTS.md) |
