@@ -28,6 +28,8 @@ Router 在线时约每秒刷新。默认 important 提醒待答、待核对、�
 
 实现依据见[角色提示与提醒](../index.ts)、[协作 Skill](../skills/osa/SKILL.md)、[工单操作](../src/workflow.mjs)和[交付条件](../src/delivery.mjs)。
 
+**如果工单已在 waiting，已经选定方向但还不想继续**，当前版本请先用 `/osa pause T1` 暂停，再用 `/osa feedback T1 选 A，等我放行` 留下说明，按实际工单号替换。此时选择只是反馈，原问题仍在。准备继续时用 `/osa run T1` 恢复待答。此时问题编号会更新，旧候选失效，查看新编号再明确答复。没有待答问题时 run 会安排执行。直接用 answer 后再暂停可能已经触发处理。撤销写入用 restrict，是另一项独立操作。见[对照实测](research/human-intervention.md)。
+
 ## 从 DSH 借鉴什么
 
 以下编号沿用最初的七个设计问题。上游依据固定在 `8c32a9d`，右栏给出本项目的选择。
