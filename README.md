@@ -8,11 +8,42 @@
 
 默认在重要分歧前提问。想先记录决定、稍后再做时，用 `hold-answer`。人工等待需要当前编号明确放行，技术阻塞可按新线索只读复评。升级前先退出旧版本并备份状态。
 
-## 先体验，再接入真实项目
+## 安装与启动
 
-1. [亲手验收，约 15 分钟](demo/README.md)。在仓库根目录用 PowerShell 7 运行 `.\demo\start.ps1 new -Run morning`。示例使用独立配置和本地脚本模型。可选[离线消息旅程](demo/channels.md)。
-2. [核对 0.5.0 验收结果](docs/releases/0.5.0/README.md)和[可复跑证据](docs/releases/0.5.0/verification.md)。模型能力、真实平台认证和外发由使用环境另行验证。
-3. [准备运行环境](docs/runtime.md)，再按[使用手册](docs/usage.md)登记可信项目。真实模型可能产生费用。
+需要 Windows x64、PowerShell 7、Node.js 22 和 npm。首次获取源码时，在 PowerShell 中克隆并进入仓库。
+
+```powershell
+git clone https://github.com/BaiYunfeiii/omp-super-agent-extension.git
+Set-Location omp-super-agent-extension
+```
+
+在仓库根目录安装运行时并检查启动器。首次安装需要访问 npm，或已有完整的本机 npm 缓存。
+
+```powershell
+.\scripts\setup-runtime.ps1
+.\scripts\osa.ps1 help
+```
+
+看到 `Runtime ready` 后，仓库内 `.runtime/` 的 Bun 1.4.4、OMP 19.2.1 和原生终端模块已通过检查。启动器会在打开 Router 或 Worker 时加载扩展，无需全局安装。缓存安装和重装选项见[运行环境](docs/runtime.md)。
+
+### 体验隔离演示
+
+```powershell
+.\demo\start.ps1 new -Run morning
+```
+
+演示使用独立配置和本地脚本模型，无需模型账号。按[约 15 分钟的验收步骤](demo/README.md)继续，可选[离线消息旅程](demo/channels.md)。
+
+### 接入真实项目
+
+将示例路径换成可信项目的实际目录，再登记项目并启动 Router。
+
+```powershell
+.\scripts\osa.ps1 project my-project 'E:\path\to\your-project'
+.\scripts\osa.ps1 router
+```
+
+Router 沿用当前用户的 OMP 配置。使用模型前请确保 OMP 已配置可用模型，真实模型可能产生费用。在 Router 内输入 `/osa list` 查看工单，开单和启动 Worker 的步骤见[使用手册](docs/usage.md)。模型能力、真实平台认证和外发由使用环境另行验证。
 
 ## 迭代验收
 
