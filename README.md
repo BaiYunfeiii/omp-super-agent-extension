@@ -8,23 +8,42 @@
 
 默认在重要分歧前提问。想先记录决定、稍后再做时，用 `hold-answer`。人工等待需要当前编号明确放行，技术阻塞可按新线索只读复评。升级前先退出旧版本并备份状态。
 
-## 安装与启动
+## 安装为 OMP 扩展
 
-需要 Windows x64、PowerShell 7、Node.js 22 和 npm。首次获取源码时，在 PowerShell 中克隆并进入仓库。
+已有 OMP 19.2.1 时，可以直接加载本仓库的 `index.ts`。首次获取源码时，在 PowerShell 中克隆并进入仓库。
 
 ```powershell
 git clone https://github.com/BaiYunfeiii/omp-super-agent-extension.git
 Set-Location omp-super-agent-extension
 ```
 
-在仓库根目录安装运行时并检查启动器。首次安装需要访问 npm，或已有完整的本机 npm 缓存。
+在仓库根目录单次加载扩展。
+
+```powershell
+omp --extension (Resolve-Path .\index.ts).Path
+```
+
+要让扩展随 OMP 自动加载，在当前 OMP 配置目录的 `config.yml` 中加入下面的绝对路径，然后重新启动 OMP。默认配置文件是 `~/.omp/agent/config.yml`。将示例路径换成实际路径，并保留 `extensions` 中已有的条目。
+
+```yaml
+extensions:
+  - 'E:/path/to/omp-super-agent-extension/index.ts'
+```
+
+在 OMP 内输入 `/osa help` 检查扩展，再用 `/osa router` 打开工单总览并手动管理工单。`omp install` 需要插件包声明 `omp.extensions` 或 `pi.extensions`，当前仓库通过源码入口加载。见 [OMP 扩展加载文档](https://github.com/can1357/oh-my-pi/blob/main/docs/extension-loading.md#inputs-to-extension-loading)。
+
+## 启动专用 Router 和 Worker
+
+需要模型参与协调和独立 Worker 时，使用仓库的启动器。它会加载扩展、设置角色和工具，并为 Worker 绑定对应工单。
+
+本地运行时需要 Windows x64、PowerShell 7、Node.js 22 和 npm。首次安装需要访问 npm，或已有完整的本机 npm 缓存。在仓库根目录运行以下命令。
 
 ```powershell
 .\scripts\setup-runtime.ps1
 .\scripts\osa.ps1 help
 ```
 
-看到 `Runtime ready` 后，仓库内 `.runtime/` 的 Bun 1.4.4、OMP 19.2.1 和原生终端模块已通过检查。启动器会在打开 Router 或 Worker 时加载扩展，无需全局安装。缓存安装和重装选项见[运行环境](docs/runtime.md)。
+看到 `Runtime ready` 后，仓库内 `.runtime/` 的 Bun 1.4.4、OMP 19.2.1 和原生终端模块已通过检查。缓存安装和重装选项见[运行环境](docs/runtime.md)。
 
 ### 体验隔离演示
 
