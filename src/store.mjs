@@ -2,7 +2,11 @@ import { Database } from "bun:sqlite";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
-import {hydrate,initWorkflow,workflow,controlledWrite,interrupt,pending,asksToWait} from "./workflow.mjs";
+import { isDeepStrictEqual } from "node:util";
+import { configureAccess,defaultAccess,limitAccess } from "./access.mjs";
+import { ticketAttachments,attachmentList } from "./ticket-attachments.mjs";
+import { runValidationCommand } from "./validation-command.mjs";
+import {hydrate,initWorkflow,workflow,controlledWrite,interrupt,pending,asksToWait,revokeWriteAccess,readReference} from "./workflow.mjs";
 import {deliver,prepareTicket} from "./delivery.mjs";
 import {captureDelivery,isGit,verifyWorkspace} from "./workspace.mjs";
 import {initPolicy,resolvePolicy} from "./policy.mjs";
@@ -38,6 +42,14 @@ export function openStore(home=dataHome()) {
   const all=()=>db.query("SELECT data FROM tickets ORDER BY rowid DESC").all().map(r=>JSON.parse(r.data));
   const owner=id=>db.query("SELECT * FROM owners WHERE id=?").get(id);
   const settings=name=>JSON.parse(db.query("SELECT value FROM project_settings WHERE name=?").get(name)?.value ?? "{}");
+  function access(t,policy=effective(t)) {
+    const result=limitAccess(t.accessSnapshot,settings(t.project).permissions);
+    if(!policy.writable) {
+      result.write="readonly";
+      result.commands={};
+    }
+    return result;
+  }
   const log=(id,action,detail={})=>db.query("INSERT INTO history(id,time,action,detail) VALUES (?,?,?,?)")
     .run(id,now(),action,JSON.stringify(detail));
   function save(t,action,detail={}) {
@@ -65,8 +77,27 @@ export function openStore(home=dataHome()) {
       o ? "回到原 Worker 终端" : ["stopped","accepted"].includes(t.phase) ? "请查看历史，继续需明确 reopen" :
       t.handoff?.candidate ? "候选待核对，退出后用 reconcile 核对" :
       !t.handoff && t.session && !existsSync(t.session.file || "") ? "会话文件缺失，先核对再接续" : "osa worker "+t.id;
-    return {...hydrate(t),effective:effective(t),pending:pending(db,t.id),presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
+    const policy=effective(t);
+    return {...hydrate(t),effective:policy,access:access(t,policy),attachments:attachmentList(t),
+      pending:pending(db,t.id),presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
       owner:o ? {pid:o.pid,launcher:o.launcher,state:o.state,seen:o.seen}:null,hint};
+  }
+  function narrowProjectAccess(project,permissions) {
+    const affected=[];
+    for(const {data} of db.query("SELECT data FROM tickets WHERE json_extract(data,'$.project')=?").all(project)) {
+      const t=hydrate(JSON.parse(data)), previous=t.accessSnapshot ?? defaultAccess;
+      const narrowed=limitAccess(previous,permissions);
+      if(isDeepStrictEqual(previous,narrowed)) continue;
+      t.accessSnapshot=narrowed;
+      if(narrowed.write==="readonly") {t.writable=false;t.files=[];}
+      t.planApproved=false;
+      t.revision++;
+      if(!["waiting","review","stopped","accepted"].includes(t.phase)) t.phase="paused";
+      if(t.phase==="paused" || pending(db,t.id).length) interrupt(db,t,"项目权限已收紧，请核对后继续");
+      save(t,"access-tightened",{project,write:narrowed.write});
+      affected.push(t.id);
+    }
+    return affected;
   }
   function create(p,delegation) {
     const project=text(p.project,"项目名",80);
@@ -80,9 +111,13 @@ export function openStore(home=dataHome()) {
     const mode=p.mode ?? preferred ?? (p.dir || !isGit(dir) ? "existing" : "worktree");
     must(["existing","worktree","research"].includes(mode),"无效工作目录策略");
     const config=settings(project);
+    const permissions=config.permissions ?? defaultAccess;
+    const mandate=permissions.write==="worktree" || Object.keys(permissions.commands).length ?
+      "按工单有效权限调查和验证" : "只读调查";
     const t={id,project,user,policy,root:pr.root,dir,dirIdentity:identity(dir),guide:config.guide,
+      accessSnapshot:permissions,
       plan:{root:dir,mode,base:p.base??config.base,branchPrefix:p.branchPrefix??config.branchPrefix},investigation:p.investigation===true,
-      goal:text(p.goal,"目标"),mandate:text(p.mandate || "只读调查","授权"),writable:false,
+      goal:text(p.goal,"目标"),mandate:text(p.mandate || mandate,"授权"),writable:false,
       revision:1,rev:1,phase:"open",hold:null,block:null,session:null,assignments:[],created:now(),updated:now()};
     if(delegation) t.delegation=delegation;
     db.query("INSERT INTO tickets VALUES (?,?)").run(id,JSON.stringify(t));
@@ -172,28 +207,60 @@ export function openStore(home=dataHome()) {
       must(pr.root===root && pr.identity===identity(root),"同名项目已指向其他目录");
       return pr;
     }
-    if(op==="project.settings" && human && !a.binding) {
+    if(op==="project.settings") {
+      must(human && !a.binding && a.source!=="model","仅本机操作者可配置项目设置");
       const name=text(p.project,"项目名");
       must(db.query("SELECT 1 FROM projects WHERE name=?").get(name),"项目未登记");
-      must(Object.keys(p).every(k=>["project","guide","base","branchPrefix"].includes(k)),"仅支持 guide、base、branchPrefix");
+      must(Object.keys(p).every(k=>["project","guide","base","branchPrefix","permissions"].includes(k)),
+        "仅支持 guide、base、branchPrefix、permissions");
       const next=settings(name);
+      const previous=next.permissions ?? defaultAccess;
       for(const k of ["guide","base","branchPrefix"]) {
         if(p[k]===null) delete next[k];
         else if(p[k]!==undefined) next[k]=text(p[k],k);
       }
+      if(p.permissions===null) delete next.permissions;
+      else if(p.permissions!==undefined) next.permissions=configureAccess(p.permissions,previous);
       db.query("INSERT OR REPLACE INTO project_settings VALUES (?,?)").run(name,JSON.stringify(next));
+      const permissions=next.permissions ?? defaultAccess;
+      if(!isDeepStrictEqual(previous,permissions)) {
+        const affected=narrowProjectAccess(name,permissions);
+        return {project:name,settings:next,applies:affected.length ? "future tickets and live restrictions" : "future tickets",affected};
+      }
       return {project:name,settings:next,applies:"future tickets"};
     }
     if(op==="projects" && human) return db.query("SELECT * FROM projects ORDER BY name").all()
-      .map(pr=>({...pr,settings:settings(pr.name),policy:resolvePolicy(db,{project:pr.name,user:userName()}).values}));
+      .map(pr=>{
+        const config=settings(pr.name);
+        if(a.source==="model") delete config.permissions;
+        return {...pr,settings:config,policy:resolvePolicy(db,{project:pr.name,user:userName()}).values};
+      });
     if(op==="create" && human) return view(create(p));
     if(op==="list" && human) return all().map(view);
     const t=get(p.id);
     const o=owner(t.id);
     if(a.binding) verify(t,a.binding);
+    if(["attachment.add","attachment.remove","attachment.read"].includes(op)) return ticketAttachments(api,op,p,a,t);
+    if(op==="reference.read") {
+      must(a.kind==="worker","仅绑定的 Worker 可读取资料目录");
+      verify(t,a);
+      return readReference(api,t,p.path);
+    }
     if(a.kind==="worker") {
       verify(t,a);
       must(["show","history","pulse","ask","block","unblock","claim","progress","report","turnEnd"].includes(op),"Worker 无权执行");
+    }
+    if(op==="access.adopt") {
+      must(human && !a.binding && a.source!=="model","仅本机操作者可让工单采用项目权限");
+      must(Object.keys(p).every(key=>key==="id"),"采用项目权限只接受工单号");
+      must(!["accepted","stopped"].includes(t.phase) && !o && !t.handoff && !pending(db,t.id).length,
+        "请先关闭 Worker，核对接续和待办，再让未结束工单采用项目权限");
+      const next=settings(t.project).permissions ?? defaultAccess;
+      if(isDeepStrictEqual(t.accessSnapshot ?? defaultAccess,next)) return view(t);
+      t.accessSnapshot=next;
+      t.planApproved=false;
+      t.revision++;
+      return view(save(t,"access-adopted",{project:t.project,write:next.write}));
     }
     if(op==="show") return view(t);
     if(op==="reconcile" && human && !a.binding) return reconcile(api,t,p);
@@ -274,7 +341,7 @@ export function openStore(home=dataHome()) {
   function suspendSource(id,source) {
     const t=get(id);
     if(["accepted","stopped"].includes(t.phase)) return;
-    t.revision++; t.writable=false; t.files=[];
+    t.revision++; revokeWriteAccess(t);
     t.phase="paused";t.delivery=null;
     interrupt(db,t,"来源 "+source+" 的准入收紧，请重新核对");
     save(t,"source-restricted",{source});
@@ -340,6 +407,10 @@ export function openStore(home=dataHome()) {
     }
     if(op==="grant" && a.kind==="local") prepareTicket(api,p.id);
     if(op==="report" || op==="accept") return deliver(api,op,p,a);
+    if(op==="checkCommand") {
+      const {signal,...command}=p;
+      return runValidationCommand(api,command,a,signal);
+    }
     if(op==="write") {
       must(a.kind==="worker","只有已绑定 Worker 可调用受控写入");
       verifyWorkspace(get(p.id).workspace);
@@ -347,7 +418,7 @@ export function openStore(home=dataHome()) {
     }
     return transact(op,p,a);
   }
-  const api={db,home,run,get,all,create,save,log,owner,verify,view,effective,suspendSource,queueRequest,close:()=>db.close()};
+  const api={db,home,run,get,all,create,save,log,owner,verify,view,effective,access,suspendSource,queueRequest,close:()=>db.close()};
   // 0.4.x represented an operator pause only in history. Later restrictions and
   // reconciliation can replace the reason, so do not infer intent from that string.
   db.transaction(()=>{

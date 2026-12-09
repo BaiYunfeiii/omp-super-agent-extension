@@ -1,6 +1,6 @@
 import {defaults,resolvePolicy,policyCommand} from "./policy.mjs";
 import {requireThat as must} from "./common.mjs";
-import {interrupt} from "./workflow.mjs";
+import {interrupt,revokeWriteAccess} from "./workflow.mjs";
 
 export const userName=()=>process.env.OSA_USER || "default";
 
@@ -34,15 +34,16 @@ function plan(t,before,after,fields) {
   const effectiveBefore=limited(previous.values,before.values);
   const effectiveAfter=limited(snapshot.values,after.values);
   const planChanged=effectiveBefore.autonomy!==effectiveAfter.autonomy;
-  const clearGrant=(!effectiveAfter.writable && (effectiveBefore.writable || !!t.writable)) ||
-    (planChanged && !!t.writable);
+  const hasGrant=!!t.writable || t.accessSnapshot?.write==="worktree" || Object.keys(t.accessSnapshot?.commands ?? {}).length>0;
+  const clearGrant=(!effectiveAfter.writable && (effectiveBefore.writable || hasGrant)) ||
+    (planChanged && hasGrant);
   return {adoptedFields:fields,actualWorkspace:workspace(t),effectiveBefore,effectiveAfter,
     snapshotAfter:snapshot,clearGrant,planChanged};
 }
 function update(api,t,change) {
   t.policy=change.snapshotAfter;
   if(change.clearGrant) {
-    t.writable=false;t.files=[];t.revision++;
+    revokeWriteAccess(t);t.revision++;
     if(!["waiting","review","stopped","accepted"].includes(t.phase)) t.phase="paused";
     interrupt(api.db,t,"写入或方案审批策略变化，已撤销文件授权，请重新核对");
   }

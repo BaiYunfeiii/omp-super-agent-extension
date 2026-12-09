@@ -21,7 +21,7 @@ $osa = (Resolve-Path .\scripts\osa.ps1).Path
 
 分发包也可以解压后从任意位置直接运行 `bun <解压目录>/bin/osa.mjs`。这时应准备独立 Bun 和 OMP，并设置 `OSA_OMP_CLI`。验收脚本、完整设计史和演示使用源码检出。
 
-## 自动委托只读调研
+## 自动派工调研
 
 启动专用 Router 后输入：
 
@@ -31,11 +31,43 @@ $osa = (Resolve-Path .\scripts\osa.ps1).Path
 
 将 `music` 换成已登记项目。Router 根据任务和项目拆单偏好建一张或多张工单，回复工单号后结束本轮。本机后台进程接手排队，在你关闭 Router 后也可继续。目录重叠的工单串行，目录独立时最多同时运行两个后台 Worker。查看进度用 `/osa list` 或 `/osa show T1`。实际编号以 Router 回执为准。
 
-`/osa new music 任务` 先登记一张工单，`/osa run T1` 交办已有工单。调研需要 PoC 时，仍沿用该工单。自动派工目前以只读权限开工，需要写验证脚本时，可在当前回合结束后用 `/osa grant T1 相对文件路径` 追加写入授权。已有交付时先记录返工反馈，再继续。Worker 测试命令的执行权限在 B018 中跟踪。[项目权限待办](backlog.md#下一项)
+`/osa new music 任务` 先登记一张工单，`/osa run T1` 交办已有工单。调研需要 PoC 时仍沿用该工单。默认可以逐文件授予写入，也可以为可信项目配置 [Worker 权限](#项目权限和-poc)。已有交付时先记录返工反馈，再继续。
 
 待答或交付后，Windows 桌面提醒可打开对应的原生 OMP 会话。看到已验收的只读结果时，也可以打开原会话追问。需要安排后续处理时，使用工单的答复或返工操作。提醒未出现在桌面时，可在专用 Router 输入 `/osa open T1`，也可在终端运行 `& $osa worker T1`。通知需要 PowerShell 7 在 PATH 上。Windows 屏蔽弹窗时可从任务栏托盘查看短时保留的入口。
 
 后台派工日志在状态目录的 `dispatch.log`。重新打开专用 Router 会处理尚未领取的委托，也可用 `& $osa dispatch` 在前台重试调度。明确人工暂停的工单仍需放行。启动失败后先看 `/osa show T1` 的原因，修复后用 `/osa run T1` 重试；占用不明时先核对会话和进程。
+
+## 项目权限和 PoC
+
+项目设置接受 `permissions.write`、`permissions.readRoots` 和 `permissions.commands`。例如在 PowerShell 7 中给已登记的 `music` 项目添加权限。将示例资料目录换成你的实际目录。
+
+```powershell
+$bun = (Resolve-Path .\.runtime\node_modules\bun\bin\bun.exe).Path
+@{
+  project = 'music'
+  permissions = @{
+    write = 'worktree'
+    readRoots = @('E:\path\to\reference')
+    commands = @{
+      poc = @{ executable = $bun; args = @('run', 'poc/probe.mjs') }
+    }
+  }
+} | ConvertTo-Json -Depth 8 -Compress | & $osa project.settings -
+```
+
+| 设置 | 行为 |
+| --- | --- |
+| `readonly` | 文件工具以只读工作。 |
+| `files` | 默认。用 `/osa grant T1 相对文件路径` 逐文件授予写入。 |
+| `worktree` | 在本单独立 Git worktree 内写普通文件，可以新建子目录。现有工作目录仍按逐文件授权。 |
+| `readRoots` | 可列出指定资料目录并以只读方式读取不超过 256 KiB 的 UTF-8 普通文件，目录身份变化时需重新确认。 |
+| `commands` | Worker 可以按名称运行已配置的验证。可执行文件绝对路径、指纹和参数固定，工作目录为本工单目录。 |
+
+新增授权用于新工单。旧单在退出 Worker 并核对未决动作后，可用 `/osa access.adopt T1` 采用当前项目权限，再回到原会话。已结束的工单先用 `/osa reopen T1` 重开。项目收紧时及时约束旧单，扩大项目配置需要重新采用。`/osa restrict T1` 撤销本单写入和已配置命令。用 `/osa show T1` 查看实际权限，授权和收紧操作可在工单历史中核对。
+
+用 `/osa attach T1 E:\path\note.md` 保存本单的 UTF-8 文件快照，也可用 `/osa attachment.add {"id":"T1","name":"验收口径","text":"原文摘录"}` 保存摘录。其他工单只能访问各自的附件。用 `/osa detach T1 附件编号` 移除后续工具访问，历史会话里的既有内容继续保留。
+
+验证程序及其加载的脚本仍以本机账号运行。固定入口和参数约束 OSA 如何启动它，程序的文件和网络权限由运行环境决定。撤权或超时会尝试停止直接子进程，并保留待核对记录。
 
 ## 一张工单的操作
 

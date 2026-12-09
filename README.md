@@ -64,7 +64,9 @@ extensions:
 
 Router 沿用当前用户的 OMP 配置。使用模型前请确保 OMP 已配置可用模型，真实模型可能产生费用。在 Router 内输入 `/osa list` 查看工单，开单和启动 Worker 的步骤见[使用手册](docs/usage.md)。模型能力、真实平台认证和外发由使用环境另行验证。
 
-当前主干可用 `/osa run my-project 调研请求` 建单并交办。Router 按需拆单，后台 Worker 可在关闭 Router 后继续。工单交付后，桌面提醒可打开原生会话供你追问。参见[自动派工](docs/usage.md#自动委托只读调研)和 [B017 验收](docs/backlog.md#已完成)。
+当前主干可用 `/osa run my-project 调研请求` 建单并交办。Router 按需拆单，后台 Worker 可在关闭 Router 后继续。工单交付后，桌面提醒可打开原生会话供你追问。参见[自动派工](docs/usage.md#自动派工调研)和 [B017 验收](docs/backlog.md#已完成)。
+
+可信项目可配置 [Worker 权限和 PoC 验证命令](docs/usage.md#项目权限和-poc)。[本机 Web 工单工作台](docs/workbench.md)记录了从浏览器派工、查看与继续会话的设计。
 
 ## 迭代验收
 

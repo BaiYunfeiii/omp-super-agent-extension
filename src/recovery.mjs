@@ -3,7 +3,7 @@ import {join} from "node:path";
 import {directory,identity,now,requireThat as must,text} from "./common.mjs";
 import {captureDelivery} from "./workspace.mjs";
 import {prepareTicket} from "./delivery.mjs";
-import {digest,pending,interrupt,fileTarget} from "./workflow.mjs";
+import {digest,pending,interrupt,fileTarget,writeAuthorized} from "./workflow.mjs";
 
 export function inspectUnknown(api,id) {
   const t=api.get(id);
@@ -11,7 +11,7 @@ export function inspectUnknown(api,id) {
     candidate:t.handoff?.candidate,actions:pending(api.db,id).map(job=>{
       if (!job.detail.path) return job;
       try {
-        const {path}=fileTarget(t,job.detail.path,api.home);
+        const {path}=fileTarget(t,job.detail.path,api.home,true);
         return {...job,observed:existsSync(path)?digest(readFileSync(path)):null};
       } catch(e) {return {...job,unreadable:e.message};}
     })};
@@ -133,7 +133,8 @@ export function reconcile(api,t,p) {
   if(p.result==="retry") {
     must(!duringStop && !t.question && !t.handoff && !t.hold && !t.block &&
       pending(api.db,t.id).length===1,"先核对其余动作、限制和问题");
-    must(!job.detail.path || (t.writable && api.effective(t).writable && t.files.includes(job.detail.path)),
+    must(!job.detail.command,"请核对验证命令的实际结果并登记 done 或 cancel，再明确发起下一轮");
+    must(!job.detail.path || writeAuthorized(api,t,job.detail.path),
       "原写入权限已失效，请保留暂停或取消旧动作，重新授权后再执行");
   }
   if(p.result!=="pause") api.db.query("UPDATE actions SET state=? WHERE action=? AND state='check'")

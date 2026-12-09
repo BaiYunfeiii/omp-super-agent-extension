@@ -1,9 +1,11 @@
 import {randomUUID,createHash} from "node:crypto";
-import {closeSync,existsSync,lstatSync,openSync,writeFileSync,fsyncSync,readFileSync,realpathSync} from "node:fs";
-import {join,relative,resolve,isAbsolute} from "node:path";
+import {closeSync,existsSync,fstatSync,lstatSync,mkdirSync,openSync,opendirSync,writeFileSync,fsyncSync,readFileSync,readSync,realpathSync,statSync} from "node:fs";
+import {dirname,join,relative,resolve,isAbsolute} from "node:path";
 import {checkDir,inside,now,requireThat as must,text} from "./common.mjs";
+import {validReadRoot} from "./access.mjs";
 
 export const digest=bytes=>createHash("sha256").update(bytes).digest("hex");
+export const workerTextLimit=256*1024;
 // Conservative brake for a few common contradictory instructions. Never infer
 // a choice, permission or release from wording. Adapters should send structured holds.
 export function asksToWait(value) {
@@ -38,6 +40,7 @@ export function interrupt(db,t,reason) {
   t.reason=reason;
 }
 export function complete(db,t,token) {
+  must(!pending(db,t.id).some(row=>row.detail.command),"先等待验证命令结束或核对其结果");
   db.query("UPDATE actions SET state='done' WHERE id=? AND state='running' AND owner=?").run(t.id,token);
 }
 export function hydrate(t) {
@@ -45,7 +48,59 @@ export function hydrate(t) {
   t.hold ??=null; t.block ??=null;
   return t;
 }
-export function fileTarget(t,name,home) {
+export function workerReadPath(t,input,access,home) {
+  checkDir(t);
+  const name=text(input,"读取路径",4096);
+  must(name===input && !name.startsWith("@") && !name.startsWith("~") &&
+    !/^www\./i.test(name) && !/^[A-Za-z][\w+.-]+:/.test(name),
+    "请使用工单相对路径或资料目录绝对路径");
+  const path=realpathSync.native(resolve(t.dir,name));
+  const own=inside(t.dir,path) &&
+    (!inside(home,path) || inside(join(home,"workspaces",t.id,"tree"),path));
+  if(own) return path;
+  const stat=lstatSync(path);
+  must(!inside(home,path) && access.readRoots.some(root=>inside(root.path,path) && validReadRoot(root)) &&
+    (stat.isDirectory() || (stat.isFile() && stat.nlink===1)),
+  "只允许读取工单目录和已授权的资料目录");
+  return path;
+}
+
+export function readWorkerText(path) {
+  must(statSync(path).isFile(),"请选择普通文件");
+  const fd=openSync(path,"r");
+  try {
+    const stat=fstatSync(fd);
+    must(stat.isFile() && stat.size<=workerTextLimit,"文件应为不超过 256 KiB 的普通文件");
+    const buffer=Buffer.alloc(workerTextLimit+1);
+    let size=0;
+    while(size<buffer.length) {
+      const n=readSync(fd,buffer,size,buffer.length-size,null);
+      if(!n) break;
+      size+=n;
+    }
+    must(size<=workerTextLimit,"文件不能超过 256 KiB");
+    return new TextDecoder("utf-8",{fatal:true}).decode(buffer.subarray(0,size));
+  } finally {
+    closeSync(fd);
+  }
+}
+
+export function readReference(api,t,input) {
+  const path=workerReadPath(t,input,api.access(t),api.home);
+  if(!lstatSync(path).isDirectory()) return {path,content:readWorkerText(path)};
+  const directory=opendirSync(path);
+  const entries=[];
+  try {
+    for(let entry; entries.length<200 && (entry=directory.readSync());) {
+      entries.push({name:entry.name,directory:entry.isDirectory()});
+    }
+    return {path,entries,truncated:entries.length===200 && directory.readSync()!==null};
+  } finally {
+    directory.closeSync();
+  }
+}
+
+export function fileTarget(t,name,home,createParents=false) {
   checkDir(t);
   name=text(name,"相对文件路径",512);
   const parts=name.replaceAll("\\","/").split("/");
@@ -58,7 +113,7 @@ export function fileTarget(t,name,home) {
     at=join(at,part);
     let stat;
     try {stat=lstatSync(at);} catch(e) {
-      if(e.code==="ENOENT" && i===parts.length-1) break;
+      if(e.code==="ENOENT" && (createParents || i===parts.length-1)) break;
       throw e;
     }
     must(!stat.isSymbolicLink() && relative(at,realpathSync.native(at))==="" &&
@@ -67,11 +122,26 @@ export function fileTarget(t,name,home) {
   return {path,name:parts.join("/")};
 }
 const hashFile=path=>existsSync(path) ? digest(readFileSync(path)) : null;
+export function worktreeWrite(api,t) {
+  return api.access(t).write==="worktree" && t.workspace?.mode==="worktree" && t.workspace.dir===t.dir;
+}
+export function writeAuthorized(api,t,name) {
+  return api.effective(t).writable && (worktreeWrite(api,t) ||
+    (api.access(t).write!=="readonly" && t.writable && t.files.includes(name)));
+}
+export function revokeWriteAccess(t) {
+  if(t.accessSnapshot) {
+    const access=t.accessSnapshot;
+    t.accessSnapshot={...access,write:access.write==="worktree"?"files":access.write,commands:{}};
+  }
+  t.writable=false;
+  t.files=[];
+}
 export function canWrite(api,t,name) {
   must(!t.hold && !t.block,"人工等待或技术阻塞尚未解除");
-  const target=fileTarget(t,name,api.home);
+  const target=fileTarget(t,name,api.home,worktreeWrite(api,t));
   must(api.effective(t).autonomy!=="plan" || t.planApproved,"需要先审核方案并明确批准");
-  must(api.effective(t).writable && t.writable && t.files.includes(target.name),"没有该文件的写入授权");
+  must(writeAuthorized(api,t,target.name),"没有该文件的写入授权");
   must(t.phase==="working" && !t.question && !t.delivery,"等待、暂停或评审期间不可写");
   return target;
 }
@@ -87,7 +157,7 @@ export function controlledWrite(api,p,a) {
     const t=get(p.id);verify(t,a);
     const target=canWrite(api,t,p.path);
     const active=pending(db,t.id);
-    must(!active.some(x=>x.state==="check" || x.detail.path || x.state==="queued"),"存在待处理或待核对动作");
+    must(!active.some(x=>x.state==="check" || x.detail.path || x.detail.command || x.state==="queued"),"存在待处理或待核对动作");
     const detail={path:target.name,before:hashFile(target.path),after:digest(bytes)};
     db.query("INSERT INTO actions VALUES (?,?,?,'running',?,?,?)")
       .run(action,t.id,t.revision,a.token,JSON.stringify(detail),now());
@@ -99,6 +169,10 @@ export function controlledWrite(api,p,a) {
       const {path}=canWrite(api,t,p.path);
       must(t.revision===expected.revision && hashFile(path)===expected.before,"授权或文件已变化");
       must(db.query("SELECT state FROM actions WHERE action=?").get(action)?.state==="running","动作已被撤销");
+      if(worktreeWrite(api,t)) {
+        mkdirSync(dirname(path),{recursive:true});
+        fileTarget(t,p.path,api.home);
+      }
       const fd=openSync(path,expected.before===null?"wx":"w");
       try {writeFileSync(fd,bytes);fsyncSync(fd);} finally {closeSync(fd);}
       must(hashFile(path)===expected.after,"写入后内容不匹配");
@@ -185,14 +259,14 @@ export function workflow(api,op,p,a,t) {
     return hold("recorded","已记录选择，暂不继续："+answer.text);
   }
   if(op==="restrict" && human) {
-    t.writable=false;t.files=[];t.revision++;
+    revokeWriteAccess(t);t.revision++;
     if(!["waiting","review","stopped","accepted"].includes(t.phase)) t.phase="paused";
     interrupt(db,t,"写入授权已撤销，请核对后明确继续");
     return store("restrict");
   }
   if(op==="reopen" && a.kind==="local") {
     must(["accepted","stopped"].includes(t.phase),"只有已结束工单需要重开");
-    t.revision++;t.delivery=null;t.writable=false;t.files=[];t.planApproved=false;
+    revokeWriteAccess(t);t.revision++;t.delivery=null;t.planApproved=false;
     if(t.question) t.question={id:"Q"+(t.rev+1),text:t.question.text,number:0};
     if(t.hold) t.hold={...t.hold,id:"H"+(t.rev+1)};
     t.phase=pending(db,t.id).length?"check":t.hold?"paused":t.question?"waiting":"paused";
@@ -239,7 +313,7 @@ export function workflow(api,op,p,a,t) {
   }
   if(op==="grant" && a.kind==="local") {
     must(!t.handoff,"接续期间不能扩大写入权限");
-    must(api.effective(t).writable,"当前策略禁止写入");
+    must(api.effective(t).writable && api.access(t).write!=="readonly","当前策略禁止写入");
     const file=fileTarget(t,p.path,api.home).name;
     must(!pending(db,t.id).length,"已有动作，请先完成或暂停核对");
     if(!t.files.includes(file)) t.files.push(file);

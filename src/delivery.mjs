@@ -1,6 +1,6 @@
 import {checkDir, directory, identity, inside, now, requireThat as must, text} from "./common.mjs";
 import {captureDelivery, prepareWorkspace, verifyWorkspace} from "./workspace.mjs";
-import {complete, hydrate, pending} from "./workflow.mjs";
+import {complete, hydrate, pending, worktreeWrite} from "./workflow.mjs";
 
 // Preparation can create a branch. Call only after the ticket ID has committed, outside
 // any SQLite write transaction. A retry finds the same immutable workspace receipt.
@@ -58,7 +58,8 @@ function requireReady(api,op,p,a,t) {
   must(Array.isArray(addressed) && addressed.length===remaining.length &&
     remaining.every(id=>addressed.includes(id)),"请用 addressed 列出并在报告中回应全部未处理反馈 ID："+remaining.join(", "));
   for(const job of active) {
-    const currentTurn=a.kind==="worker" && job.state==="running" && job.owner===a.token && !job.detail.path;
+    const currentTurn=a.kind==="worker" && job.state==="running" && job.owner===a.token &&
+      !job.detail.path && !job.detail.command;
     const covered=remaining.length && job.state==="queued" && job.detail.reason==="feedback";
     must(currentTurn || covered,"还有待处理或待核对动作："+job.action);
   }
@@ -67,8 +68,10 @@ function requireReady(api,op,p,a,t) {
 
 function mayAutoAccept(api,t) {
   if(t.investigation!==true || t.writable || t.files.length || api.effective(t).acceptance!=="auto-readonly") return false;
+  if(worktreeWrite(api,t) || Object.keys(api.access(t).commands).length) return false;
   return !api.db.query("SELECT 1 FROM history WHERE id=? AND action IN ('grant','write') LIMIT 1").get(t.id) &&
-    !api.db.query("SELECT 1 FROM actions WHERE id=? AND json_extract(detail,'$.path') IS NOT NULL LIMIT 1").get(t.id);
+    !api.db.query(`SELECT 1 FROM actions WHERE id=? AND
+      (json_extract(detail,'$.path') IS NOT NULL OR json_extract(detail,'$.command') IS NOT NULL) LIMIT 1`).get(t.id);
 }
 
 // The bounded file writer journals an action before writing. Some actions complete

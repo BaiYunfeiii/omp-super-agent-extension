@@ -190,14 +190,20 @@ test("S8 pre-send check notices changes to a delivered file without ticket edits
 });
 
 test("S3 revoking a sender freezes pending work; enabling again cannot restore it",()=>{
+  run("project.settings",{project,permissions:{
+    write:"worktree",commands:{verify:{executable:process.execPath,args:["--version"]}},
+  }});
   const {id}=listen("ingest",event);
   expect(run("show",{id}).pending).toHaveLength(1);
+  expect(run("show",{id}).access.commands).toHaveProperty("verify");
   for(const actor of ["replacement","me"])
     listen("register",{source,project,spaces:["group"],actors:[actor]});
   const t=run("show",{id});
   expect(t.phase).toBe("paused");
   expect(t.pending).toHaveLength(0);
   expect(t.writable).toBe(false);
+  expect(t.access.write).toBe("files");
+  expect(t.access.commands).toEqual({});
 });
 
 test("S3 restricting writes does not strand an unchanged review",()=>{

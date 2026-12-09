@@ -19,7 +19,12 @@ export function parse(line) {
   if(op==="policy.adopt") return [op,{id:args[0],rev:Number(args[1]),expectedVersion:Number(args[2])}];
   if(op==="handoff") return [op,{id:args[0],rev:Number(args[1]),digest:args[2],reason:tail(3)}];
   if(op==="reconcile") return [op,{id:args[0],rev:Number(args[1]),action:args[2],result:args[3],evidence:tail(4)}];
-  if(["prepare","handoff.preview","inspect"].includes(op)) return [op,{id:args[0]}];
+  if(["prepare","handoff.preview","inspect","access.adopt"].includes(op)) return [op,{id:args[0]}];
+  if(op==="attach") return ["attachment.add",{id:args[0],path:tail(1)}];
+  if(op==="detach") {
+    if(args.length!==2) throw Error("detach 只接受工单和附件编号");
+    return ["attachment.remove",{id:args[0],attachment:args[1]}];
+  }
   if(["grant","ask","feedback","propose","progress"].includes(op))
     return [op,{id:args[0],[op==="grant"?"path":"text"]:tail(1)}];
   if(["confirm","hold-confirm","resume"].includes(op) && args.length!==2)
@@ -48,7 +53,8 @@ export const help=[
   "prepare T1 准备项目目录   ·   accept T1 V编号   ·   handoff.preview T1 查看接续依据",
   "handoff T1 版本 摘要 核对理由   ·   inspect T1   ·   reconcile T1 版本 动作ID done|cancel|retry|pause 依据",
   "policy.show [T1]   ·   policy.preview / policy.apply / policy.undo + JSON   ·   policy.adopt.preview T1   ·   policy.adopt T1 工单版本 策略版本",
-  "transcript T1 最近对话   ·   project.settings + JSON 设置后续工单的 Git 基线、分支前缀及交付说明",
+  "transcript T1 最近对话   ·   project.settings + JSON 设置项目权限和工作约定",
+  "access.adopt T1 采纳项目权限   ·   attach T1 绝对路径   ·   detach T1 附件编号",
   "approve-plan T1 工单版本   ·   listener.sources   ·   listener.events + JSON",
   "在独立终端执行 osa worker T1。命令行也支持 osa <操作> - 从 stdin 读取 JSON。",
 ].join("\n");
@@ -103,7 +109,12 @@ export function format(value) {
   if(Array.isArray(value) && value.every(t=>t.presence))
     return ordered(value).map(t=>inline(t.id+"  "+phaseLabel(t)+"  "+t.project+" / "+t.presence+"  "+t.goal.slice(0,64)+"  "+hint(t))).join("\n") || "暂无记录";
   if(value?.presence) return [value.id+" · "+phaseLabel(value)+" · "+value.project+" / "+value.presence,
-    value.goal,"初始范围  "+value.mandate,"写入清单  "+(value.writable && value.effective?.writable?value.files.join(", "):"只读"),
+    value.goal,"初始范围  "+value.mandate,
+    "写入范围  "+(value.access?.write==="worktree" && value.workspace?.mode==="worktree"?"本工单 worktree":
+      value.writable && value.effective?.writable && value.access?.write!=="readonly"?value.files.join(", "):"只读"),
+    value.access?.readRoots.length ? "额外只读目录  "+value.access.readRoots.map(root=>root.path).join(", ") : "",
+    Object.keys(value.access?.commands ?? {}).length ? "可运行验证  "+Object.keys(value.access.commands).join(", ") : "",
+    ...(value.attachments ?? []).map(item=>"附件  "+item.id+"  "+item.name+"  "+item.source),
     "目录  "+value.dir+(value.workspace?"":"（准备前的项目路径）"),value.guide||"",
     value.question ? value.question.id+"  "+value.question.text : "",
     "本单提问偏好（优先于项目提示）  "+(value.effective?.askGuidance || "谨慎默认，无免问例外"),
