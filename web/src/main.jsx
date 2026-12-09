@@ -156,12 +156,28 @@ function Board({board,project,onProject,filter,onFilter,onSelect}) {
   </main>;
 }
 
+const dispatchRetryKey="osa-pending-dispatch";
+function readPendingDispatch() {
+  try {
+    const value=JSON.parse(sessionStorage.getItem(dispatchRetryKey) || "null");
+    if(typeof value?.requestId==="string" && typeof value.project==="string" && typeof value.request==="string") return value;
+  } catch { /* During restricted browser sessions retries can still use the open form. */ }
+  return null;
+}
+function rememberDispatch(value) {
+  try {
+    if(value) sessionStorage.setItem(dispatchRetryKey,JSON.stringify(value));
+    else sessionStorage.removeItem(dispatchRetryKey);
+  } catch { /* The open form also holds the request ID in memory. */ }
+}
+
 function DispatchDialog({projects,project,onClose,onQueued,onSelect}) {
-  const [draft,setDraft] = useState({project:project || projects[0]?.name || "",request:""});
+  const [recovered] = useState(readPendingDispatch);
+  const [draft,setDraft] = useState(()=>recovered || {project:project || projects[0]?.name || "",request:""});
   const [receipt,setReceipt] = useState(null);
   const [busy,setBusy] = useState(false);
   const [error,setError] = useState(null);
-  const attempt = useRef(null);
+  const attempt = useRef(recovered);
   const latest = useResource(receipt ? "/api/dispatch/"+pathId(receipt.requestId || receipt.id) : null,{interval:1200});
   const dispatch = latest.data || receipt;
   const tickets = dispatch?.ids || dispatch?.ticketIds || [];
@@ -179,8 +195,10 @@ function DispatchDialog({projects,project,onClose,onQueued,onSelect}) {
     }
     setBusy(true);
     setError(null);
+    rememberDispatch(attempt.current);
     try {
       const result=await api("/api/dispatch",{body:attempt.current});
+      rememberDispatch(null);
       setReceipt(result);
       onQueued();
     } catch (failure) {setError(failure);}
@@ -200,6 +218,12 @@ function DispatchDialog({projects,project,onClose,onQueued,onSelect}) {
       <Notice error={error}/>
       <footer className="dialog-actions">
         <button type="button" className="button" onClick={onClose}>取消</button>
+        {attempt.current && <button type="button" className="button" disabled={busy} onClick={()=>{
+          rememberDispatch(null);
+          attempt.current=null;
+          setDraft({project:project || projects[0]?.name || "",request:""});
+          setError(null);
+        }}>放弃本次重试</button>}
         <button type="submit" className="button primary" disabled={busy || !draft.project || !draft.request.trim()}>
           {busy?"正在提交…":attempt.current?"重试提交":"提交并派工"}
         </button>

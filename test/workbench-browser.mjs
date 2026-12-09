@@ -220,12 +220,27 @@ try {
   page.on("request",request=>{
     if(request.method()==="POST" && new URL(request.url()).pathname==="/api/dispatch") submission=request.postDataJSON();
   });
+  let reportLost;
+  const lostResponse=new Promise(resolve=>{reportLost=resolve;});
+  await page.route(app.origin+"/api/dispatch",async route=>{
+    const reply=await route.fetch();
+    await route.abort();
+    reportLost(reply.status());
+  },{times:1});
   await click(page,"新建并派工");
   await page.getByLabel("目标和验收条件",{exact:true}).fill("WEB_ACCEPTANCE 验证导出并确认同步范围");
-  const received=page.waitForResponse(res=>res.url()===app.origin+"/api/dispatch" && res.status()===202);
   await click(page,"提交并派工");
+  assert.equal(await lostResponse,202);
+  const originalId=submission?.requestId;
+  assert.ok(originalId);
+  await page.reload();
+  await page.getByRole("heading",{name:"工单看板"}).waitFor();
+  await click(page,"新建并派工");
+  assert.equal(await page.getByLabel("目标和验收条件",{exact:true}).inputValue(),"WEB_ACCEPTANCE 验证导出并确认同步范围");
+  const received=page.waitForResponse(res=>res.url()===app.origin+"/api/dispatch" && res.status()===202);
+  await click(page,"重试提交");
   await received;
-  assert.ok(submission?.requestId);
+  assert.equal(submission?.requestId,originalId);
   await page.close();
   allowResult=true;
   const tickets=await until(()=>{

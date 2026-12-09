@@ -44,7 +44,7 @@ flowchart LR
     Session --> Web
 ```
 
-浏览器用小范围请求访问 OSA 工单操作。提交时先保存原文与浏览器请求 ID，断线重试沿用 ID。工作台用 RPC 打开只处理本次请求的 OMP Router。Router 共用工单创建和派工事务，数据库保存工单号和原请求回执。启动、目录互斥、派工占用、暂停和验收继续由工单操作管理。
+浏览器用小范围请求访问 OSA 工单操作。提交时先保存原文与浏览器请求 ID，断线或刷新后可在原标签页沿用 ID 重试。工作台用 RPC 打开只处理本次请求的 OMP Router。Router 共用工单创建和派工事务，数据库保存工单号和原请求回执。启动、目录互斥、派工占用、暂停和验收继续由工单操作管理。
 
 第一版以状态快照和短轮询更新列表、详情及进度。在网页内提交答复或返工由现有工单输入流程消费。完整自由对话先打开原生 OMP。实现网页内对话时，托管原 Worker 的 OMP RPC 连接。网页用 POST 提交输入，用 SSE 接收输出和状态。断线后按事件序号补读并核对当前快照。已有原生进程占用时，网页仍可查看历史并定位原会话。[OMP RPC](https://github.com/can1357/oh-my-pi/blob/v19.2.1/docs/rpc.md) · [浏览器 SSE](https://developer.mozilla.org/en-US/docs/Web/API/Server-sent_events/Using_server-sent_events)
 
