@@ -7,10 +7,11 @@ export function parse(line) {
   const tokens=[...line.matchAll(/\S+/g)];
   const tail=n=>line.slice(tokens[n+1]?.index ?? line.length).trimEnd();
   const rest=tail(0);
+  if(op==="delegate") throw Error("请用 /osa run 项目名 调研请求");
   if(rest.startsWith("{")) return [op==="new"?"create":op,JSON.parse(line.trim().slice(op.length).trim())];
   if(op==="project") return [op,{name:args[0],root:tail(1)}];
   if(op==="new") return ["create",{project:args[0],goal:tail(1)}];
-  if(op==="delegate" || (op==="run" && args.length>1)) return ["delegate",{project:args[0],request:tail(1)}];
+  if(op==="run" && args.length>1) return ["delegate",{project:args[0],request:tail(1)}];
   if(op==="release") return [op,{id:args[0],rev:Number(args[1]),evidence:tail(2)}];
   if(op==="accept") return [op,{id:args[0],version:args[1]}];
   if(op==="approve-plan") return [op,{id:args[0],rev:Number(args[1])}];

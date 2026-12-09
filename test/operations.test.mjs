@@ -15,7 +15,8 @@ test("run accepts an existing ticket or opens and queues a research request",()=
   expect(parse('run {"id":"T2"}')).toEqual(["run",{id:"T2"}]);
   const request=["delegate",{project:"music",request:"比较两个方案\n需要时做 PoC"}];
   expect(parse("run music 比较两个方案\n需要时做 PoC")).toEqual(request);
-  expect(parse("delegate music 比较两个方案\n需要时做 PoC")).toEqual(request);
+  expect(()=>parse("delegate music 比较两个方案")).toThrow("/osa run");
+  expect(()=>parse('delegate {"project":"music","request":"比较两个方案"}')).toThrow("/osa run");
 });
 
 test("project guidance is pinned, plan approval is revision-bound and new feedback retires it",()=>{
