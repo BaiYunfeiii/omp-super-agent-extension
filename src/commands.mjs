@@ -10,6 +10,7 @@ export function parse(line) {
   if(rest.startsWith("{")) return [op==="new"?"create":op,JSON.parse(line.trim().slice(op.length).trim())];
   if(op==="project") return [op,{name:args[0],root:tail(1)}];
   if(op==="new") return ["create",{project:args[0],goal:tail(1)}];
+  if(op==="delegate") return [op,{project:args[0],request:tail(1)}];
   if(op==="release") return [op,{id:args[0],rev:Number(args[1]),evidence:tail(2)}];
   if(op==="accept") return [op,{id:args[0],version:args[1]}];
   if(op==="approve-plan") return [op,{id:args[0],rev:Number(args[1])}];
@@ -36,6 +37,7 @@ export function parse(line) {
 export const help=[
   "OMP Super Agent · 在普通会话输入 /osa router 启用",
   "project 项目名 绝对目录   ·   projects   ·   new 项目名 目标",
+  "专用 Router：/osa delegate 项目名 调研请求",
   "list   ·   show T1   ·   open T1   ·   history T1   ·   stop T1",
   "run T1 开始或继续   ·   pause T1   ·   reopen T1   ·   feedback T1 内容",
   "grant T1 相对文件名（允许写入或覆盖）   ·   restrict T1 撤销写入",
@@ -85,8 +87,10 @@ function hint(t) {
 export function panelLines(rows) {
   const sorted=ordered(rows);
   const lines=sorted.slice(0,6).map(t=>{
-    const note=t.question ? t.question.id+" "+t.question.text : t.reason;
-    return inline(t.id+" · "+phaseLabel(t)+" / "+t.presence+" · "+t.project+" · "+t.goal.slice(0,40)+
+    const note=t.question ? t.question.id+" "+t.question.text : t.reason || (t.delegation && t.checkpoint);
+    const phase=t.delegation && t.phase==="working" && t.pending?.some(job=>job.state==="queued") ?
+      (t.presence==="starting"?"启动中":"排队") : phaseLabel(t);
+    return inline(t.id+" · "+phase+" / "+t.presence+" · "+t.project+" · "+t.goal.slice(0,40)+
       (note?" · "+note:"")).slice(0,140);
   });
   const hidden=sorted.slice(6).filter(t=>priority(t)<2).length;

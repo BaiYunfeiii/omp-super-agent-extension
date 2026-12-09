@@ -10,6 +10,14 @@ const late=ticket("T1","accepted",{
   feedback:[{id:"a",text:"旧版",addressedBy:"V3"},{id:"b",text:"横屏"},{id:"c",text:"竖屏"}],
 });
 
+test("delegated work shows dispatch progress and worker checkpoints",()=>{
+  const queued=ticket("T1","working",{delegation:{requestId:"request"},pending:[{state:"queued"}]});
+  expect(panelLines([queued])[0]).toContain("排队");
+  expect(panelLines([{...queued,presence:"starting"}])[0]).toContain("启动中");
+  expect(panelLines([{...queued,pending:[{state:"running"}],presence:"online",checkpoint:"确认兼容范围"}])[0])
+    .toContain("确认兼容范围");
+});
+
 test("list, detail and widget show the same remaining count after reason changes",()=>{
   const label="历史已验收 · 2 条反馈待处理";
   for(const output of [format([late]),format(late),panelLines([late])[0]]) {

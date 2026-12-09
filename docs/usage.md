@@ -15,11 +15,25 @@ $osa = (Resolve-Path .\scripts\osa.ps1).Path
 
 请将示例路径换成实际目录。默认本地库为用户目录下 `.omp-super-agent/osa.sqlite`。可在所有相关终端指定相同的 `OSA_HOME`。它应放在项目外的本地磁盘。使用其他兼容 OMP 安装时，可将 `OSA_OMP_CLI` 指向其 `dist/cli.js`。不要同时运行使用不同存储版本的进程。
 
-- **完整模式** 通过启动器打开 Router 和 Worker。它显式加载同一扩展包、角色规则、Skill、只读临时助手和工单工具。无需全局安装扩展。
+- **完整模式** 通过启动器打开 Router 和 Worker。Router 只使用协调工具，绑定后的 Worker 使用工单工具，可调用只读临时助手。无需全局安装扩展。
 - **手动模式** 日常 OMP 可用 `--extension <本仓库绝对路径>/index.ts` 加载命令，输入 `/osa router` 后启用总览。普通会话保留原工具，不自动消费工单。需要模型参与协调时用完整模式。
 - **脚本模式** PowerShell 中用 `& $osa list`。终端内用 `/osa list`。长文本优先通过 CLI 的 `操作名 -` 传入 UTF-8 JSON。成功输出 JSON，错误写入标准错误并返回非零退出码。
 
 分发包也可以解压后从任意位置直接运行 `bun <解压目录>/bin/osa.mjs`。这时应准备独立 Bun 和 OMP，并设置 `OSA_OMP_CLI`。验收脚本、完整设计史和演示使用源码检出。
+
+## 自动委托只读调研
+
+启动专用 Router 后输入：
+
+```text
+/osa delegate music 调研现有导出模块。分别给出兼容性和迁移成本两项可以独立使用的结论。
+```
+
+将 `music` 换成已登记项目。Router 根据任务和项目拆单偏好建一张或多张工单，回复工单号后结束本轮。本机后台进程接手排队，在你关闭 Router 后也可继续。目录重叠的工单串行，目录独立时最多同时运行两个后台 Worker。查看进度用 `/osa list` 或 `/osa show T1`。实际编号以 Router 回执为准。
+
+待答或交付后，Windows 桌面提醒可打开对应的原生 OMP 会话。看到已验收的只读结果时，也可以打开原会话追问。需要安排后续处理时，使用工单的答复或返工操作。提醒未出现在桌面时，可在专用 Router 输入 `/osa open T1`，也可在终端运行 `& $osa worker T1`。通知需要 PowerShell 7 在 PATH 上。Windows 屏蔽弹窗时可从任务栏托盘查看短时保留的入口。
+
+后台派工日志在状态目录的 `dispatch.log`。重新打开专用 Router 会处理尚未领取的委托，也可用 `& $osa dispatch` 在前台重试调度。明确人工暂停的工单仍需放行。启动失败后先看 `/osa show T1` 的原因，修复后用 `/osa run T1` 重试；占用不明时先核对会话和进程。
 
 ## 一张工单的操作
 
@@ -27,7 +41,7 @@ $osa = (Resolve-Path .\scripts\osa.ps1).Path
 | --- | --- | --- |
 | 登记工作 | `/osa new music 调查布局，先给预览` | 默认只读，保存原话。也可以请 Router 模型为明确请求建单 |
 | 查状态 | `/osa list`、`/osa show T1` | 编号以实际返回为准。区分工单阶段、会话占用和下一步 |
-| 打开 | `/osa open T1` | 显示定位或启动提示。离线时另开 PowerShell 运行 `& $osa worker T1`。在线时切回已有窗口 |
+| 打开 | `/osa open T1` | 专用 Router 可以打开离线委托的原会话。其他场景显示定位或启动提示。也可另开 PowerShell 运行 `& $osa worker T1` |
 | 明确文件范围 | `/osa grant T1 src/layout.txt` | 每次允许创建或整份覆盖一个文件。先核对项目目录和原文件。需扩大授权时先结束或暂停在途工作 |
 | 交办 | `/osa run T1` | 进入持久队列，在线 Worker 空闲时处理。也可先排队后打开 |
 | 给反馈 | `/osa feedback T1 保留底栏` | 待答时只记录。待验收时撤下当前版，再用 run 发起返工 |

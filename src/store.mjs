@@ -20,6 +20,8 @@ export function openStore(home=dataHome()) {
     CREATE TABLE IF NOT EXISTS project_settings(name TEXT PRIMARY KEY,value TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS sequence(n INTEGER PRIMARY KEY AUTOINCREMENT);
     CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,data TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS delegations(request_id TEXT PRIMARY KEY,payload TEXT NOT NULL,ids TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS dispatch_notices(id TEXT NOT NULL,key TEXT NOT NULL,PRIMARY KEY(id,key));
     CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY,token TEXT UNIQUE,dir TEXT,identity TEXT,
       launcher INTEGER,pid INTEGER,sid TEXT,state TEXT,seen TEXT);
     CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY,id TEXT,time TEXT,action TEXT,detail TEXT);
@@ -40,6 +42,7 @@ export function openStore(home=dataHome()) {
     .run(id,now(),action,JSON.stringify(detail));
   function save(t,action,detail={}) {
     const previous=t.rev;
+    if(t.phase!=="paused" && t.launchFailure) delete t.launchFailure;
     t.rev++;
     t.updated=now();
     const n=db.query("UPDATE tickets SET data=? WHERE id=? AND json_extract(data,'$.rev')=?")
@@ -65,7 +68,7 @@ export function openStore(home=dataHome()) {
     return {...hydrate(t),effective:effective(t),pending:pending(db,t.id),presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
       owner:o ? {pid:o.pid,launcher:o.launcher,state:o.state,seen:o.seen}:null,hint};
   }
-  function create(p) {
+  function create(p,delegation) {
     const project=text(p.project,"项目名",80);
     const pr=db.query("SELECT * FROM projects WHERE name=?").get(project);
     must(pr && identity(pr.root)===pr.identity,"请先登记并核对项目 "+project);
@@ -81,12 +84,54 @@ export function openStore(home=dataHome()) {
       plan:{root:dir,mode,base:p.base??config.base,branchPrefix:p.branchPrefix??config.branchPrefix},investigation:p.investigation===true,
       goal:text(p.goal,"目标"),mandate:text(p.mandate || "只读调查","授权"),writable:false,
       revision:1,rev:1,phase:"open",hold:null,block:null,session:null,assignments:[],created:now(),updated:now()};
+    if(delegation) t.delegation=delegation;
     db.query("INSERT INTO tickets VALUES (?,?)").run(id,JSON.stringify(t));
     log(id,"create",{goal:t.goal,mandate:t.mandate,dir,policy});
-    if(asksToWait(t.goal) || asksToWait(t.mandate))
-      workflow(api,"pause",{id,text:asksToWait(t.goal)?t.goal:t.mandate},
+    const wait=[t.goal,t.mandate,delegation?.request].find(asksToWait);
+    if(wait)
+      workflow(api,"pause",{id,text:wait},
         {kind:"local",actor:"caution",source:"intake"},hydrate(t));
     return t;
+  }
+  function delegate(p,a) {
+    const requestId=text(p.requestId,"委托标识",128);
+    text(p.request,"原始委托");
+    const project=text(p.project,"项目名",80);
+    must(Array.isArray(p.goals) && p.goals.length>0,"请提供至少一张委托工单");
+    const goals=Array.from(p.goals,goal=>text(goal,"工单目标"));
+    const request=p.request;
+    const payload=JSON.stringify({project,request,goals});
+    const previous=db.query("SELECT payload,ids FROM delegations WHERE request_id=?").get(requestId);
+    if(previous) {
+      must(previous.payload===payload,"委托标识已用于其他内容");
+      return {requestId,ids:JSON.parse(previous.ids)};
+    }
+    must(goals.length===1 || resolvePolicy(db,{project,user:userName()}).values.split==="independent",
+      "项目拆单偏好要求合并为一张工单");
+    const ids=goals.map(goal=>{
+      const t=create({project,goal,investigation:true},{requestId,request});
+      if(!t.hold) workflow(api,"run",{id:t.id},a,hydrate(t));
+      return t.id;
+    });
+    db.query("INSERT INTO delegations VALUES (?,?,?)").run(requestId,payload,JSON.stringify(ids));
+    return {requestId,ids};
+  }
+  function queuedLaunch(t) {
+    if(t.phase!=="working" || t.hold || t.question || t.handoff) return null;
+    const jobs=pending(db,t.id);
+    const job=jobs[0];
+    return jobs.length===1 && job.state==="queued" && job.revision===t.revision &&
+      (!t.block || job.detail.reason==="clue") ? job : null;
+  }
+  function failLaunch(t,p) {
+    const action=text(p.action,"待派工动作",128);
+    const reason=text(p.reason,"启动失败原因",1600);
+    if(owner(t.id) || queuedLaunch(t)?.action!==action) return null;
+    t.phase="paused";
+    t.reason=reason;
+    t.launchFailure={action,reason};
+    interrupt(db,t,reason);
+    return view(save(t,"launch-failed",t.launchFailure));
   }
   function verify(t,a) {
     const o=owner(t.id);
@@ -97,6 +142,23 @@ export function openStore(home=dataHome()) {
   }
   function dispatch(op,p,a) {
     const human=a.kind==="local";
+    if(op==="delegate") {
+      must(human && !a.binding && a.actor==="router" && a.source==="model","仅已受理委托的 Router 可提交工单");
+      return delegate(p,a);
+    }
+    if(["dispatch.jobs","dispatch.occupied","dispatch.notice","dispatch.fail"].includes(op)) {
+      must(human && !a.binding && a.source!=="model","仅本机派工进程可查询队列、登记提醒和记录启动失败");
+      if(op==="dispatch.jobs")
+        return db.query("SELECT data FROM tickets WHERE json_type(data,'$.delegation')='object' ORDER BY rowid")
+          .all().map(row=>view(JSON.parse(row.data)));
+      if(op==="dispatch.occupied")
+        return db.query("SELECT data FROM tickets JOIN owners USING(id)").all().map(row=>view(JSON.parse(row.data)));
+      const t=get(p.id);
+      must(t.delegation,"只能处理已委托的工单");
+      if(op==="dispatch.fail") return failLaunch(t,p);
+      return db.query("INSERT OR IGNORE INTO dispatch_notices VALUES (?,?)")
+        .run(t.id,text(p.key,"提醒键",256)).changes===1;
+    }
     if(op.startsWith("policy.") || op.startsWith("listener.")) {
       must(human && !a.binding && a.source!=="model","仅本机操作者可管理策略和连接");
       return op.startsWith("policy.") ? preferences(api,op,p) : listenerCommand(api,op,p);
@@ -147,6 +209,12 @@ export function openStore(home=dataHome()) {
     if(op==="reserve" && a.kind==="launcher") {
       must(!o,"已有占用，请查看原终端或核对失联原因");
       must(t.phase!=="stopped","工单已停止");
+      if(a.background===true) {
+        must(t.delegation && queuedLaunch(t),"工单已无可执行的后台派工");
+        const {count}=db.query(`SELECT COUNT(*) AS count FROM owners JOIN tickets USING (id)
+          WHERE json_extract(tickets.data,'$.assignments[#-1].background')=1`).get();
+        must(count<2,"已有两个后台 Worker，等待可用并发位置");
+      }
       checkDir(t);
       if(t.session) {
         if(t.handoff) must(!t.handoff.candidate && t.handoff.rev===t.rev && a.proofRev===t.rev,"接续版本不符，请核对");
@@ -159,7 +227,7 @@ export function openStore(home=dataHome()) {
       const token=randomUUID();
       db.query("INSERT INTO owners VALUES (?,?,?,?,?,NULL,NULL,'starting',?)")
         .run(t.id,token,t.dir,t.dirIdentity,a.pid,now());
-      t.assignments.push({id:token,at:now(),dir:t.dir});
+      t.assignments.push({id:token,at:now(),dir:t.dir,...(a.background===true?{background:true}:{})});
       if(t.handoff) t.handoff.rev=t.rev+1;
       save(t,"reserve",{token});
       return {ticket:t,token};
@@ -259,8 +327,14 @@ export function openStore(home=dataHome()) {
     if(op==="handoff" && a.kind==="local" && !a.binding) return approveHandoff(api,p);
     if(op==="finishHandoff" && a.kind==="worker") return finishHandoff(api,p,a);
     if(op==="reserve" && a.kind==="launcher") {
-      must(get(p.id).phase!=="stopped","工单已停止");
-      const t=prepareTicket(api,p.id);
+      const initial=get(p.id);
+      must(initial.phase!=="stopped","工单已停止");
+      if(a.background===true) must(initial.delegation && queuedLaunch(initial),"工单已无可执行的后台派工");
+      // Auto-accepted research can still be discussed in its existing session.
+      const viewAccepted=initial.phase==="accepted" && initial.delegation && initial.session &&
+        initial.workspace && !a.background;
+      const t=viewAccepted ? initial : prepareTicket(api,initial.id);
+      if(viewAccepted) verifyWorkspace(t.workspace);
       if(t.session && !t.handoff && !owner(t.id) && a.lease==="free") checkHistory(t);
       if(t.handoff) a={...a,proofRev:handoffProof(api,t.id)};
     }

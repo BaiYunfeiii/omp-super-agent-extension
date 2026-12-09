@@ -5,8 +5,13 @@ import {join,resolve} from "node:path";
 import {openStore} from "../src/store.mjs";
 import {parse,help} from "../src/commands.mjs";
 import {requireThat as must,text} from "../src/common.mjs";
+import {runDispatcher} from "../src/dispatcher.mjs";
+import {notifyDesktop} from "../src/desktop.mjs";
+import {shouldWakeDispatcher,startDispatcher} from "../src/start-dispatcher.mjs";
+import {waitForWorker} from "../src/worker-rpc.mjs";
 
 const base=resolve(import.meta.dir,"..");
+const entry=join(base,"bin","osa.mjs");
 const bundled=join(base,".runtime","node_modules","@oh-my-pi","pi-coding-agent","dist","cli.js");
 const script=process.env.OSA_OMP_CLI ? resolve(process.env.OSA_OMP_CLI) : bundled;
 const command=existsSync(script) ? [process.execPath,script] : [process.platform==="win32" ? "omp.exe" : "omp"];
@@ -21,27 +26,43 @@ function lease(id) {
     return v.held.includes(id) ? "held" : v.unknown.includes(id) ? "unknown" : "free";
   } catch { return "unknown"; }
 }
-async function launch(store,id) {
+async function launch(store,id,background=false) {
   const expected=id ? store.get(id).session?.id : null;
-  const actor={kind:"launcher",pid:process.pid,expected,lease:lease(expected)};
-  const reservation=id ? store.run("reserve",{id},actor) : null;
+  if(background && store.owner(id)) return {busy:true};
+  const actor={kind:"launcher",pid:process.pid,expected,lease:lease(expected),background};
+  let reservation;
+  try {
+    reservation=id ? store.run("reserve",{id},actor) : null;
+  } catch(error) {
+    if(background && (store.owner(id) || error.code==="OSA_WORKER_BUSY" ||
+      /目录与 .* 重叠|已有两个后台 Worker|目录准备中或上次准备中断|准备期间工单已变化/.test(error.message))) return {busy:true};
+    throw error;
+  }
   const [exe,...args]=command;
   args.push("--extension",base);
-  args.push("--tools",id?"read,task,osa_work":"read,task,osa_route");
+  args.push("--tools",id?"read,task,osa_work":"osa_route");
   if(expected && !reservation.ticket.handoff) args.push("--resume",expected);
+  if(background) args.push("--mode","rpc","--no-title");
   const env={...process.env,PI_AUTO_QA:"0",OSA_HOME:store.home,OSA_ROLE:id?"worker":"router",
-    OSA_TICKET:id||"",OSA_TOKEN:reservation?.token||"",OSA_LAUNCHER:String(process.pid)};
-  let clean=false;
+    OSA_TICKET:id||"",OSA_TOKEN:reservation?.token||"",OSA_LAUNCHER:String(process.pid),
+    OSA_DISPATCH_RUNTIME:process.execPath,OSA_ENTRY:entry,...(process.env.OSA_OMP_CLI ? {OSA_OMP_CLI:script} : {})};
+  let clean=false, child;
   try {
-    const child=spawn(exe,args,{cwd:reservation?.ticket.dir || process.cwd(),env,stdio:"inherit",windowsHide:true});
-    const code=await new Promise((ok,fail)=>{
+    child=spawn(exe,args,{cwd:reservation?.ticket.dir || process.cwd(),env,
+      stdio:background?"pipe":"inherit",windowsHide:true});
+    const code=background ? await waitForWorker(child,()=>store.run("show",{id})) : await new Promise((ok,fail)=>{
       child.once("error",fail);
       child.once("close",code=>ok(code ?? 1));
     });
     clean=code===0;
-    process.exitCode=code;
+    if(!background) process.exitCode=code;
   } finally {
-    if(id) store.run("exit",{id,clean},{...actor,token:reservation.token});
+    if(id) {
+      const owner=store.owner(id);
+      const exitedBeforeBind=background && owner?.state==="starting" && !owner.pid &&
+        (child?.exitCode!=null || child?.signalCode!=null);
+      store.run("exit",{id,clean:clean || !child?.pid || exitedBeforeBind},{...actor,token:reservation.token});
+    }
   }
 }
 
@@ -50,8 +71,22 @@ async function main() {
   if(!cmd || ["help","--help","-h"].includes(cmd)) return console.log(help+"\nosa router   ·   osa worker T1");
   const store=openStore();
   try {
-    if(cmd==="router") return await launch(store,null);
+    if(cmd==="router") {
+      if(store.run("dispatch.jobs").length) {
+        try { await startDispatcher(process.execPath,store.home); }
+        catch { console.error("后台派工启动失败，请运行 osa dispatch 重试"); }
+      }
+      return await launch(store,null);
+    }
     if(cmd==="worker") return await launch(store,text(args[0],"工单 ID"));
+    if(cmd==="dispatch") {
+      await runDispatcher({
+        store, runWorker:ticket=>launch(store,ticket.id,true),
+        notify:process.env.PI_NOTIFICATIONS==="off" ? undefined :
+          (ticket,key)=>notifyDesktop({ticket,key,entry,home:store.home}),
+      });
+      return;
+    }
     const [op,p]=args.length===1 && args[0]==="-" ? [cmd,await new Response(Bun.stdin.stream()).json()] :
       parse([cmd,...args].join(" "));
     let actor;
@@ -61,6 +96,10 @@ async function main() {
       actor={kind:"reconciler",token:o.token,lease:lease(o.sid)};
     }
     const result=store.run(op==="open"?"show":op==="new"?"create":op,p,actor);
+    if(shouldWakeDispatcher(op,result)) {
+      try { await startDispatcher(process.execPath,store.home); }
+      catch { console.error("后台派工启动失败，请运行 osa dispatch 重试"); }
+    }
     console.log(JSON.stringify(result,null,2));
   } finally {store.close();}
 }
