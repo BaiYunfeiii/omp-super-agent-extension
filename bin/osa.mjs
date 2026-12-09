@@ -15,6 +15,30 @@ const entry=join(base,"bin","osa.mjs");
 const bundled=join(base,".runtime","node_modules","@oh-my-pi","pi-coding-agent","dist","cli.js");
 const script=process.env.OSA_OMP_CLI ? resolve(process.env.OSA_OMP_CLI) : bundled;
 const command=existsSync(script) ? [process.execPath,script] : [process.platform==="win32" ? "omp.exe" : "omp"];
+async function web(store,args) {
+  const flags=new Set(args);
+  must(args.every(arg=>arg==="--no-open") && flags.size===args.length,"工作台支持 web 或 web --no-open");
+  const {startWorkbench}=await import("../src/web-server.mjs");
+  const app=await startWorkbench({store,command,entry,assets:join(base,"web-dist")});
+  console.log(app.url);
+  if(!flags.has("--no-open")) {
+    const launcher=process.platform==="win32"?"explorer.exe":process.platform==="darwin"?"open":"xdg-open";
+    const browser=spawn(launcher,[app.url],{windowsHide:true,stdio:"ignore"});
+    browser.once("error",()=>console.error("请在浏览器中打开上方的工作台链接"));
+    browser.unref();
+  }
+  await new Promise(resolve=>{
+    const stop=()=>{
+      process.off("SIGINT",stop);
+      process.off("SIGTERM",stop);
+      resolve();
+    };
+    process.once("SIGINT",stop);
+    process.once("SIGTERM",stop);
+  });
+  await app.close();
+}
+
 function lease(id) {
   if(!id) return "free";
   const [exe,...args]=command;
@@ -68,9 +92,10 @@ async function launch(store,id,background=false) {
 
 async function main() {
   const [cmd,...args]=process.argv.slice(2);
-  if(!cmd || ["help","--help","-h"].includes(cmd)) return console.log(help+"\nosa router   ·   osa worker T1");
+  if(!cmd || ["help","--help","-h"].includes(cmd)) return console.log(help+"\nosa web   ·   osa router   ·   osa worker T1");
   const store=openStore();
   try {
+    if(cmd==="web") return await web(store,args);
     if(cmd==="router") {
       if(store.run("dispatch.jobs").length) {
         try { await startDispatcher(process.execPath,store.home); }

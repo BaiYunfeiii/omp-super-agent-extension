@@ -15,6 +15,23 @@ import {initListener,listenerCommand,onTicketChange} from "./listener.mjs";
 import {previewHandoff,handoffProof,approveHandoff,bindCandidate,finishHandoff,reconcile,checkHistory,checkCandidate,inspectUnknown} from "./recovery.mjs";
 import { alive, checkDir, dataHome, directory, identity, inside, local, now, requireThat as must, text } from "./common.mjs";
 
+const webLeaseMs=120_000;
+const webErrors={
+  start:"无法启动 OMP Router，请核对本机 OMP 配置。",
+  timeout:"OMP Router 未能及时完成派工，请检查模型连接后重新交办。",
+  noPlan:"Router 没有提交可执行的拆单结果，请检查请求后重新交办。",
+  wake:"工单已入队，但后台派工未启动。请重新打开工作台或运行 osa dispatch。",
+};
+function webId(value) {
+  must(typeof value==="string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value),
+    "请提供有效的网页委托标识");
+  return value.toLowerCase();
+}
+function webReceipt(row) {
+  return row ? {requestId:row.request_id,project:row.project,request:row.request,status:row.status,
+    ids:JSON.parse(row.ids),...(row.error ? {error:row.error} : {})} : null;
+}
+
 export function openStore(home=dataHome()) {
   mkdirSync(home,{recursive:true,mode:0o700});
   home=directory(home);
@@ -25,6 +42,10 @@ export function openStore(home=dataHome()) {
     CREATE TABLE IF NOT EXISTS sequence(n INTEGER PRIMARY KEY AUTOINCREMENT);
     CREATE TABLE IF NOT EXISTS tickets(id TEXT PRIMARY KEY,data TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS delegations(request_id TEXT PRIMARY KEY,payload TEXT NOT NULL,ids TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS web_requests(
+      request_id TEXT PRIMARY KEY,project TEXT NOT NULL,request TEXT NOT NULL,status TEXT NOT NULL,
+      ids TEXT NOT NULL DEFAULT '[]',error TEXT,token TEXT,launcher INTEGER,lease_until INTEGER);
+    CREATE INDEX IF NOT EXISTS web_requests_status ON web_requests(status);
     CREATE TABLE IF NOT EXISTS dispatch_notices(id TEXT NOT NULL,key TEXT NOT NULL,PRIMARY KEY(id,key));
     CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY,token TEXT UNIQUE,dir TEXT,identity TEXT,
       launcher INTEGER,pid INTEGER,sid TEXT,state TEXT,seen TEXT);
@@ -41,6 +62,7 @@ export function openStore(home=dataHome()) {
   };
   const all=()=>db.query("SELECT data FROM tickets ORDER BY rowid DESC").all().map(r=>JSON.parse(r.data));
   const owner=id=>db.query("SELECT * FROM owners WHERE id=?").get(id);
+  const webRequest=id=>db.query("SELECT * FROM web_requests WHERE request_id=?").get(id);
   const settings=name=>JSON.parse(db.query("SELECT value FROM project_settings WHERE name=?").get(name)?.value ?? "{}");
   function access(t,policy=effective(t)) {
     const result=limitAccess(t.accessSnapshot,settings(t.project).permissions);
@@ -135,6 +157,11 @@ export function openStore(home=dataHome()) {
     must(Array.isArray(p.goals) && p.goals.length>0,"请提供至少一张委托工单");
     const goals=Array.from(p.goals,goal=>text(goal,"工单目标"));
     const request=p.request;
+    const web=webRequest(requestId);
+    if(web || a.web) {
+      const scope=webContext(a);
+      must(scope.requestId===requestId && scope.project===project && scope.request===request,"委托与网页请求不匹配");
+    }
     const payload=JSON.stringify({project,request,goals});
     const previous=db.query("SELECT payload,ids FROM delegations WHERE request_id=?").get(requestId);
     if(previous) {
@@ -149,7 +176,63 @@ export function openStore(home=dataHome()) {
       return t.id;
     });
     db.query("INSERT INTO delegations VALUES (?,?,?)").run(requestId,payload,JSON.stringify(ids));
+    if(web) db.query(`UPDATE web_requests SET status='dispatched',ids=?,token=NULL,launcher=NULL,lease_until=NULL
+      WHERE request_id=?`).run(JSON.stringify(ids),requestId);
     return {requestId,ids};
+  }
+  function webContext(a) {
+    must(a.kind==="local" && !a.binding && a.actor==="router" && a.source==="model" && a.web,
+      "仅绑定的 Router 可处理网页委托");
+    const row=webRequest(webId(a.web.requestId));
+    must(row?.status==="routing" && row.token===a.web.token && row.lease_until>Date.now(),
+      "网页委托派工已变更，不能继续提交");
+    return webReceipt(row);
+  }
+  function webDispatch(op,p,a) {
+    if(op==="web.context") return webContext(a);
+    must(a.kind==="local" && !a.binding && a.source!=="model","仅本机工作台可管理网页委托");
+    if(op==="web.list") return db.query("SELECT * FROM web_requests ORDER BY rowid DESC").all().map(webReceipt);
+    if(op==="web.claim") {
+      const active=db.query("SELECT * FROM web_requests WHERE status='routing'").get();
+      if(active) {
+        if(active.lease_until>Date.now() && alive(active.launcher)!==false) return null;
+        db.query(`UPDATE web_requests SET status='queued',token=NULL,launcher=NULL,lease_until=NULL
+          WHERE request_id=?`).run(active.request_id);
+      }
+      const row=db.query("SELECT * FROM web_requests WHERE status='queued' ORDER BY rowid LIMIT 1").get();
+      if(!row) return null;
+      const token=randomUUID();
+      const claimed=db.query(`UPDATE web_requests SET status='routing',token=?,launcher=?,lease_until=?
+        WHERE request_id=? RETURNING *`).get(token,process.pid,Date.now()+webLeaseMs,row.request_id);
+      return {receipt:webReceipt(claimed),token};
+    }
+
+    const id=webId(p.requestId), row=webRequest(id);
+    if(op==="web.get") return webReceipt(row);
+    if(op==="web.wake") {
+      if(row?.status!=="dispatched") return webReceipt(row);
+      return webReceipt(db.query("UPDATE web_requests SET error=? WHERE request_id=? RETURNING *")
+        .get(p.ready===true?null:webErrors.wake,id));
+    }
+    if(op==="web.submit") {
+      must(Object.keys(p).every(key=>["requestId","project","request"].includes(key)),"网页委托只接受标识、项目和调研请求");
+      const project=text(p.project,"项目名",80), request=text(p.request,"调研请求");
+      if(row) {
+        must(row.project===project && row.request===request,"网页委托标识已用于其他内容");
+        return webReceipt(row);
+      }
+      must(db.query("SELECT 1 FROM projects WHERE name=?").get(project),"请先登记项目 "+project);
+      must(!asksToWait(request),"请求含等待条件，请在明确可以开工后再交办");
+      must(!db.query("SELECT 1 FROM delegations WHERE request_id=?").get(id),"委托标识已用于其他内容");
+      return webReceipt(db.query(`INSERT INTO web_requests(request_id,project,request,status)
+        VALUES (?,?,?,'queued') RETURNING *`).get(id,project,request));
+    }
+    must(op==="web.release" || op==="web.fail","未知网页派工操作");
+    if(row?.status!=="routing" || row.token!==p.token) return webReceipt(row);
+    const retry=op==="web.release";
+    const error=Object.hasOwn(webErrors,p.error) ? webErrors[p.error] : webErrors.noPlan;
+    return webReceipt(db.query(`UPDATE web_requests SET status=?,error=?,token=NULL,launcher=NULL,lease_until=NULL
+      WHERE request_id=? RETURNING *`).get(retry?"queued":"failed",retry?null:error,id));
   }
   function queuedLaunch(t) {
     if(t.phase!=="working" || t.hold || t.question || t.handoff) return null;
@@ -177,6 +260,7 @@ export function openStore(home=dataHome()) {
   }
   function dispatch(op,p,a) {
     const human=a.kind==="local";
+    if(op.startsWith("web.")) return webDispatch(op,p,a);
     if(op==="delegate") {
       must(human && !a.binding && a.actor==="router" && a.source==="model","仅已受理委托的 Router 可提交工单");
       return delegate(p,a);

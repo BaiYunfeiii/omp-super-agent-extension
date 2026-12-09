@@ -34,6 +34,9 @@ const interventionGuide = [
 export default function superAgent(pi) {
   const worker=process.env.OSA_ROLE==="worker", ticket=process.env.OSA_TICKET;
   const dedicatedRouter=process.env.OSA_ROLE==="router", runtime=process.env.OSA_DISPATCH_RUNTIME;
+  const webRequest=dedicatedRouter && process.env.OSA_WEB_REQUEST_ID;
+  const routeActor={kind:"local",actor:"router",source:"model",
+    ...(webRequest?{web:{requestId:webRequest,token:process.env.OSA_WEB_REQUEST_TOKEN}}:{})};
   let router=process.env.OSA_ROLE==="router", store, timer, bound, last="", dispatching=false, candidate=false;
   let delegation;
   const seen=new Map();
@@ -46,6 +49,15 @@ export default function superAgent(pi) {
   const operator=ctx=>({kind:"local",actor:"operator",source:worker?"worker-terminal":"router-terminal",
     sid:sid(ctx),binding:worker?actor(ctx):undefined});
   const say=content=>pi.sendMessage({customType:"osa",content,display:true},{triggerTurn:false});
+  function beginDelegation(ctx,{requestId,project,request}) {
+    must(ctx.isIdle() && !delegation,"请等当前 Router 回合结束");
+    delegation={sid:sid(ctx),requestId,project,request};
+    void pi.sendUserMessage("交办调研。请用 osa_route delegate 提交目标，Worker 依工单权限验证。\n"+
+      JSON.stringify({project,request})).catch(e=>{
+      delegation=undefined;
+      ctx.ui.notify("交办未完成："+e.message,"warning");
+    });
+  }
   function own(ctx,op,args={}) {
     must(worker && main(ctx) && sid(ctx)===bound,"当前会话未绑定");
     return state().run(op,{...args,id:ticket},actor(ctx));
@@ -100,7 +112,7 @@ export default function superAgent(pi) {
     }
   }
   function start(ctx) {
-    if(!main(ctx)) return;
+    if(!main(ctx) || webRequest) return;
     timer?.();last="";
     if(worker && !bound) {
       const a=actor(ctx);
@@ -161,7 +173,8 @@ export default function superAgent(pi) {
           attachments:t.attachments.map(({id,name})=>({id,name}))};
       } else {
         guidance={personalDefault:state().run("policy.show").values.askGuidance,
-          projects:state().run("projects").map(p=>({project:p.name,askGuidance:p.policy.askGuidance})),
+          projects:state().run("projects",{},routeActor).filter(p=>!webRequest || p.name===delegation?.project)
+            .map(p=>({project:p.name,askGuidance:p.policy.askGuidance,split:p.policy.split})),
           instruction:"For existing tickets, inspect show for the ticket-specific current preference. Never transfer exceptions across projects."};
       }
       return {systemPrompt:[event.systemPrompt,interventionGuide,worker?workerGuide:routerGuide,
@@ -286,7 +299,6 @@ export default function superAgent(pi) {
           return reply(value);
         }
         must(router,"请先启用 Router");
-        const routeActor={kind:"local",actor:"router",source:"model"};
         if(action==="delegate") {
           must(dedicatedRouter && runtime && delegation?.sid===sid(ctx),"请由操作者先用 /osa run 项目名 调研请求明确交办");
           const {requestId,project,request,receipt}=delegation;
@@ -295,6 +307,7 @@ export default function superAgent(pi) {
           must(plan && Object.keys(plan).length===1 && Array.isArray(plan.goals),"请提交 JSON {goals:[目标,...]}");
           const result=state().run("delegate",{requestId,project,request,goals:plan.goals},routeActor);
           delegation.receipt=result;
+          if(webRequest) return reply(result);
           try {
             await startDispatcher(runtime,state().home);
           } catch {
@@ -303,12 +316,24 @@ export default function superAgent(pi) {
           return reply(result);
         }
         if(action==="create") {
-          must(!delegation,"当前请求请统一使用 delegate 派工");
+          must(!webRequest && !delegation,"当前请求请统一使用 delegate 派工");
           const {project,goal}=JSON.parse(text);
           return reply(state().run("create",{project,goal},routeActor));
         }
         must(["show","list","projects"].includes(action),"Router 工具无此权限");
-        return reply(state().run(action,{id:text.trim()}));
+        if(webRequest) {
+          const project=delegation?.project;
+          must(project,"当前没有已绑定的网页委托");
+          if(action==="projects") return reply(state().run("projects",{},routeActor)
+            .filter(item=>item.name===project).map(item=>({project,split:item.policy.split})));
+          const rows=state().run("list",{},routeActor).filter(item=>item.project===project)
+            .map(({id,goal,phase})=>({id,goal,phase}));
+          if(action==="list") return reply(rows);
+          const item=rows.find(row=>row.id===text.trim());
+          must(item,"本项目找不到该工单");
+          return reply(item);
+        }
+        return reply(state().run(action,{id:text.trim()},routeActor));
       },
     });
   }
@@ -317,6 +342,11 @@ export default function superAgent(pi) {
     handler:async(args,ctx)=>{
       try {
         if(!main(ctx)) throw Error("临时助手不管理工单");
+        if(webRequest) {
+          must(args==="__web_dispatch" && runtime,"仅接受已绑定的网页委托");
+          beginDelegation(ctx,state().run("web.context",{},routeActor));
+          return;
+        }
         const [op,p]=parse(args||"help");
         if(op==="help") return say(help);
         if(op==="router"&&!worker) {router=true;start(ctx);return say(help+
@@ -324,15 +354,10 @@ export default function superAgent(pi) {
         if(!router&&!worker) throw Error("先输入 /osa router");
         if(op==="delegate") {
           must(dedicatedRouter && runtime,"请从 osa router 启动专用 Router 后交办");
-          must(ctx.isIdle() && !delegation,"请等当前 Router 回合结束");
           const project=requiredText(p.project,"项目名",80), request=requiredText(p.request,"调研请求");
           must(state().run("projects").some(item=>item.name===project),"请先登记项目 "+project);
           if(asksToWait(request)) throw Error("请求含等待条件，请在明确可以开工后再交办");
-          delegation={sid:sid(ctx),requestId:randomUUID(),project,request};
-          void pi.sendUserMessage("交办调研。请用 osa_route delegate 提交目标，Worker 依工单权限验证。\n"+JSON.stringify({project,request})).catch(e=>{
-            delegation=undefined;
-            ctx.ui.notify("交办未完成："+e.message,"warning");
-          });
+          beginDelegation(ctx,{requestId:randomUUID(),project,request});
           return;
         }
         if(worker) {

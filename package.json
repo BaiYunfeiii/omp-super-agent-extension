@@ -4,8 +4,38 @@
   "private": true,
   "type": "module",
   "description": "Persistent local tickets and independent Oh My Pi workers",
-  "bin": { "osa": "bin/osa.mjs" },
-  "files": ["index.ts", "src", "bin", "skills", "rules", "agents", "docs", "examples", "GLOSSARY.md"],
-  "scripts": { "test": "bun test ./test", "osa": "bun bin/osa.mjs" },
-  "engines": { "bun": ">=1.3.14" }
+  "bin": {
+    "osa": "bin/osa.mjs"
+  },
+  "files": [
+    "index.ts",
+    "src",
+    "bin",
+    "skills",
+    "rules",
+    "agents",
+    "docs",
+    "examples",
+    "web-dist",
+    "GLOSSARY.md"
+  ],
+  "scripts": {
+    "test": "bun test ./test",
+    "osa": "bun bin/osa.mjs",
+    "web:build": "vite build --config web/vite.config.mjs",
+    "prepack": "npm run web:build"
+  },
+  "engines": {
+    "bun": ">=1.3.14"
+  },
+  "dependencies": {
+    "hono": "^5.0.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "react-markdown": "^10.1.0"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.65.2",
+    "vite": "^8.4.2"
+  }
 }

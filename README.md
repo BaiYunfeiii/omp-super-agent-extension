@@ -1,5 +1,17 @@
 # OMP Super Agent Extension
 
+## 启动本机 Web 工作台
+
+先按[运行环境](docs/runtime.md)准备 Bun 和 OMP，再在本仓库安装和构建前端。用 PowerShell 7 启动，沿用已有的本机模型与工单库。
+
+```powershell
+npm.cmd ci
+npm.cmd run web:build
+.\scripts\osa.ps1 web
+```
+
+页面打开后可在 Kanban 看板上派工并查看进度。项目权限、工作目录和派工规则集中在「设置」，点开工单可以答复、验收或回到原生 OMP 会话。参见[工作台使用说明](docs/usage.md#本机-web-工作台)。
+
 用原生 OMP 终端协调多张长期工单。Router 统一查看任务，每个 Worker 独立对话和恢复。你可以直接给 Worker 答复、要求返工并验收指定版本。
 
 **本地 MVP 0.5.0 · 等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到包注册表。
