@@ -108,7 +108,7 @@ try {
     } catch {}
   });
   await until(()=>ready,"Router RPC ready");
-  router.stdin.write(JSON.stringify({type:"prompt",message:"/osa delegate fixture DELEGATE_FIXTURE compare compatibility and migration"})+"\n");
+  router.stdin.write(JSON.stringify({type:"prompt",message:"/osa run fixture DELEGATE_FIXTURE compare compatibility and migration"})+"\n");
   await until(()=>settled && store.run("dispatch.jobs").length===2,"Router submits two tickets");
   assert.deepEqual(routerRequest,["osa_route"]);
   await until(()=>workerRequests>0,"a Worker starts before Router exits");

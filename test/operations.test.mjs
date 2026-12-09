@@ -10,6 +10,14 @@ test("operator text preserves internal spaces and line breaks; missing text stay
   expect(parse("new project")[1].goal).toBe("");
 });
 
+test("run accepts an existing ticket or opens and queues a research request",()=>{
+  expect(parse("run T2")).toEqual(["run",{id:"T2"}]);
+  expect(parse('run {"id":"T2"}')).toEqual(["run",{id:"T2"}]);
+  const request=["delegate",{project:"music",request:"比较两个方案\n需要时做 PoC"}];
+  expect(parse("run music 比较两个方案\n需要时做 PoC")).toEqual(request);
+  expect(parse("delegate music 比较两个方案\n需要时做 PoC")).toEqual(request);
+});
+
 test("project guidance is pinned, plan approval is revision-bound and new feedback retires it",()=>{
   const root=mkdtempSync(join(tmpdir(),"osa-plan-"));
   const api=openStore(join(root,"state"));

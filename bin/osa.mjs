@@ -89,6 +89,7 @@ async function main() {
     }
     const [op,p]=args.length===1 && args[0]==="-" ? [cmd,await new Response(Bun.stdin.stream()).json()] :
       parse([cmd,...args].join(" "));
+    must(op!=="delegate","请先打开专用 Router，在 OMP 内用 /osa run 项目名 调研请求");
     let actor;
     if(op==="release") {
       const o=store.owner(p.id);

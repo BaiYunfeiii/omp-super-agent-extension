@@ -22,7 +22,7 @@ const workerGuide = [
   "For a checkpoint use progress. If autonomy is plan, give the plan via progress and ask for review before writing. After ask or report, end the turn in the user's language.",
   "In delegated work, only fulfill this ticket's goal. The original request is reference for the scope and may mention other tickets.",
 ].join("\n");
-const routerGuide = "Coordinate local tickets. Use osa_route projects before creating. Keep investigation, execution, and their details in Worker sessions. For new work ask the user to use /osa delegate <project> <request>. For an active delegation submit one delegate action with JSON {goals:[...]}. Keep a cohesive investigation in one ticket. Split only independently useful research results and respect the project's split preference. Do not split dependent steps or expand the request. After submitting, acknowledge the ticket IDs and end the turn. Only the operator can grant writes, answer or accept.";
+const routerGuide = "Coordinate local tickets. Use osa_route projects before creating. Keep investigation, execution, and their details in Worker sessions. For new work ask the user to use /osa run <project> <request>. For an active new request submit one delegate action with JSON {goals:[...]}. Keep a cohesive investigation in one ticket. Split only independently useful research results and respect the project's split preference. Do not split dependent steps or expand the request. After submitting, acknowledge the ticket IDs and end the turn. Only the operator can grant writes, answer or accept.";
 const interventionGuide = [
   "ASK_GUIDANCE: Start cautious. On assigned work, prefer an extra question over a materially wrong choice.",
   "Check the original request, decisions, current scope and cheap authorized evidence first. Do not ask again about a settled choice unless the consequences changed.",
@@ -170,7 +170,7 @@ export default function superAgent(pi) {
   });
   pi.on("agent_end",async (event,ctx)=>{
     if(dedicatedRouter && main(ctx) && !event.willContinue && delegation?.sid===sid(ctx)) {
-      if(!delegation.receipt) say("这次调研尚未派工。如需重新提交，请用 /osa delegate。");
+      if(!delegation.receipt) say("这次调研尚未派工。如需重新提交，请用 /osa run 项目名 调研请求。");
       delegation=undefined;
     }
     if(candidate && main(ctx) && !event.willContinue) {
@@ -253,7 +253,7 @@ export default function superAgent(pi) {
     pi.registerTool({
       name:worker?"osa_work":"osa_route",label:worker?"工单执行":"工单协调",
       description:worker?"ask: recommendation, alternatives, impact, one question, paused work. progress: checkpoint. block: failed attempts and missing prerequisite. unblock: evidence after a clue. write: JSON string {path,content}. report: JSON string {summary,checks,files,addressed}. show: empty text.":
-        "list: empty text. show: ticket ID. projects: empty text. delegate: JSON string {goals:[...]} for the current /osa delegate request. Each goal is an independent read-only result. create: JSON string {project,goal} creates a single unqueued read-only ticket.",
+        "list: empty text. show: ticket ID. projects: empty text. delegate: JSON string {goals:[...]} for the current /osa run <project> <request>. Each goal is an independent result within the current read-only authority. create: JSON string {project,goal} creates a single unqueued ticket.",
       parameters:type({action:"string",text:"string"}),loadMode:"essential",approval:"write",
       async execute(_id,{action,text},_signal,_update,ctx) {
         must(main(ctx),"只允许绑定的顶层会话");
@@ -267,7 +267,7 @@ export default function superAgent(pi) {
         must(router,"请先启用 Router");
         const routeActor={kind:"local",actor:"router",source:"model"};
         if(action==="delegate") {
-          must(dedicatedRouter && runtime && delegation?.sid===sid(ctx),"请由操作者先用 /osa delegate 明确交办");
+          must(dedicatedRouter && runtime && delegation?.sid===sid(ctx),"请由操作者先用 /osa run 项目名 调研请求明确交办");
           const {requestId,project,request,receipt}=delegation;
           if(receipt) return reply(receipt);
           const plan=JSON.parse(text);
