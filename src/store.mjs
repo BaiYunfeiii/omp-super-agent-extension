@@ -16,6 +16,13 @@ import {previewHandoff,handoffProof,approveHandoff,bindCandidate,finishHandoff,r
 import { alive, checkDir, dataHome, directory, identity, inside, local, now, requireThat as must, text } from "./common.mjs";
 
 const webLeaseMs=120_000;
+export function ownerPresence(o) {
+  if(!o) return "offline";
+  const lastSeen=Date.parse(o.seen);
+  if(alive(o.launcher)!==true || (o.pid && alive(o.pid)!==true) || !Number.isFinite(lastSeen) || Date.now()-lastSeen>20000)
+    return "unknown";
+  return o.state;
+}
 const webErrors={
   start:"无法启动 OMP Router，请核对本机 OMP 配置。",
   timeout:"OMP Router 未能及时完成派工，请检查模型连接后重新交办。",
@@ -49,6 +56,9 @@ export function openStore(home=dataHome()) {
     CREATE TABLE IF NOT EXISTS dispatch_notices(id TEXT NOT NULL,key TEXT NOT NULL,PRIMARY KEY(id,key));
     CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY,token TEXT UNIQUE,dir TEXT,identity TEXT,
       launcher INTEGER,pid INTEGER,sid TEXT,state TEXT,seen TEXT);
+    CREATE TABLE IF NOT EXISTS terminals(id TEXT PRIMARY KEY,token TEXT UNIQUE,pipe TEXT,secret TEXT);
+    CREATE TRIGGER IF NOT EXISTS forget_terminal AFTER DELETE ON owners
+      BEGIN DELETE FROM terminals WHERE token=OLD.token; END;
     CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY,id TEXT,time TEXT,action TEXT,detail TEXT);
     CREATE INDEX IF NOT EXISTS by_ticket ON history(id,seq);`);
   initWorkflow(db);
@@ -88,20 +98,17 @@ export function openStore(home=dataHome()) {
   }
   function view(t) {
     const o=owner(t.id);
-    let presence="offline";
-    if(o) {
-      presence=o.state;
-      if(alive(o.launcher)!==true || (o.pid && alive(o.pid)!==true) || Date.now()-Date.parse(o.seen)>20000)
-        presence="unknown";
-    }
+    const presence=ownerPresence(o);
     const hint=presence==="unknown" ? "占用不明，核对终端和残留写者后再接管" :
       presence==="stopping" ? "停止中，请退出原终端并核对写者" :
       o ? "回到原 Worker 终端" : ["stopped","accepted"].includes(t.phase) ? "请查看历史，继续需明确 reopen" :
       t.handoff?.candidate ? "候选待核对，退出后用 reconcile 核对" :
       !t.handoff && t.session && !existsSync(t.session.file || "") ? "会话文件缺失，先核对再接续" : "osa worker "+t.id;
     const policy=effective(t);
+    const jobs=pending(db,t.id);
     return {...hydrate(t),effective:policy,access:access(t,policy),attachments:attachmentList(t),
-      pending:pending(db,t.id),presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
+      listenerWake:policy.wake==="explicit" && jobs.some(row=>row.state==="queued" && !!row.detail.listenerWake),
+      pending:jobs,presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
       owner:o ? {pid:o.pid,launcher:o.launcher,state:o.state,seen:o.seen}:null,hint};
   }
   function narrowProjectAccess(project,permissions) {
@@ -239,6 +246,7 @@ export function openStore(home=dataHome()) {
     const jobs=pending(db,t.id);
     const job=jobs[0];
     return jobs.length===1 && job.state==="queued" && job.revision===t.revision &&
+      (t.delegation || (job.detail.listenerWake && effective(t).wake==="explicit")) &&
       (!t.block || job.detail.reason==="clue") ? job : null;
   }
   function failLaunch(t,p) {
@@ -268,12 +276,13 @@ export function openStore(home=dataHome()) {
     if(["dispatch.jobs","dispatch.occupied","dispatch.notice","dispatch.fail"].includes(op)) {
       must(human && !a.binding && a.source!=="model","仅本机派工进程可查询队列、登记提醒和记录启动失败");
       if(op==="dispatch.jobs")
-        return db.query("SELECT data FROM tickets WHERE json_type(data,'$.delegation')='object' ORDER BY rowid")
-          .all().map(row=>view(JSON.parse(row.data)));
+        return db.query(`SELECT data FROM tickets WHERE json_type(data,'$.delegation')='object'
+          OR id IN (SELECT id FROM actions WHERE state='queued' AND json_extract(detail,'$.listenerWake') IS NOT NULL)
+          ORDER BY rowid`).all().map(row=>view(JSON.parse(row.data))).filter(t=>t.delegation || t.listenerWake);
       if(op==="dispatch.occupied")
         return db.query("SELECT data FROM tickets JOIN owners USING(id)").all().map(row=>view(JSON.parse(row.data)));
       const t=get(p.id);
-      must(t.delegation,"只能处理已委托的工单");
+      must(t.delegation || queuedLaunch(t),"只能处理已委托或允许唤醒的工单");
       if(op==="dispatch.fail") return failLaunch(t,p);
       return db.query("INSERT OR IGNORE INTO dispatch_notices VALUES (?,?)")
         .run(t.id,text(p.key,"提醒键",256)).changes===1;
@@ -361,7 +370,7 @@ export function openStore(home=dataHome()) {
       must(!o,"已有占用，请查看原终端或核对失联原因");
       must(t.phase!=="stopped","工单已停止");
       if(a.background===true) {
-        must(t.delegation && queuedLaunch(t),"工单已无可执行的后台派工");
+        must(queuedLaunch(t),"工单已无可执行的后台派工");
         const {count}=db.query(`SELECT COUNT(*) AS count FROM owners JOIN tickets USING (id)
           WHERE json_extract(tickets.data,'$.assignments[#-1].background')=1`).get();
         must(count<2,"已有两个后台 Worker，等待可用并发位置");
@@ -378,6 +387,10 @@ export function openStore(home=dataHome()) {
       const token=randomUUID();
       db.query("INSERT INTO owners VALUES (?,?,?,?,?,NULL,NULL,'starting',?)")
         .run(t.id,token,t.dir,t.dirIdentity,a.pid,now());
+      if(a.terminal) {
+        must(t.session && !t.handoff && a.expected===a.terminal.sid,"原会话已变化，请刷新");
+        db.query("INSERT INTO terminals VALUES (?,?,?,?)").run(t.id,token,a.terminal.pipe,a.terminal.secret);
+      }
       t.assignments.push({id:token,at:now(),dir:t.dir,...(a.background===true?{background:true}:{})});
       if(t.handoff) t.handoff.rev=t.rev+1;
       save(t,"reserve",{token});
@@ -480,7 +493,7 @@ export function openStore(home=dataHome()) {
     if(op==="reserve" && a.kind==="launcher") {
       const initial=get(p.id);
       must(initial.phase!=="stopped","工单已停止");
-      if(a.background===true) must(initial.delegation && queuedLaunch(initial),"工单已无可执行的后台派工");
+      if(a.background===true) must(queuedLaunch(initial),"工单已无可执行的后台派工");
       // Auto-accepted research can still be discussed in its existing session.
       const viewAccepted=initial.phase==="accepted" && initial.delegation && initial.session &&
         initial.workspace && !a.background;
@@ -502,7 +515,22 @@ export function openStore(home=dataHome()) {
     }
     return transact(op,p,a);
   }
-  const api={db,home,run,get,all,create,save,log,owner,verify,view,effective,access,suspendSource,queueRequest,close:()=>db.close()};
+  // A dead launcher cannot certify the outcome of its last action. Keep the
+  // reservation for explicit release, even if both recorded PIDs disappeared.
+  function checkLostWorkers() {
+    for(const {id,token,launcher} of db.query("SELECT id,token,launcher FROM owners WHERE state!='unknown'").all()) {
+      if(alive(launcher)!==false) continue;
+      db.transaction(()=>{
+        const current=owner(id);
+        if(current?.token!==token || current.state==="unknown" || alive(current.launcher)!==false) return;
+        const t=get(id);
+        if(pending(db,id).some(job=>job.state==="running")) interrupt(db,t,"启动进程已退出，执行结果待核对");
+        db.query("UPDATE owners SET state='unknown' WHERE token=?").run(token);
+        save(t,"interrupted",{reason:"启动进程已退出，保留占用待核对"});
+      }).immediate();
+    }
+  }
+  const api={db,home,run,get,all,create,save,log,owner,verify,view,effective,access,suspendSource,queueRequest,checkLostWorkers,close:()=>db.close()};
   // 0.4.x represented an operator pause only in history. Later restrictions and
   // reconciliation can replace the reason, so do not infer intent from that string.
   db.transaction(()=>{

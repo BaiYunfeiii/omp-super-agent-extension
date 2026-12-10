@@ -1,0 +1,148 @@
+import {spawn} from "node:child_process";
+import {createHmac,randomBytes,randomUUID} from "node:crypto";
+import {connect} from "node:net";
+import {resolve,join} from "node:path";
+import {tmpdir} from "node:os";
+import {fileURLToPath} from "node:url";
+import {requireThat as must} from "./common.mjs";
+import {ownerPresence} from "./store.mjs";
+
+const host=fileURLToPath(new URL("./pty-host.mjs",import.meta.url));
+const lost="托管终端身份或占用无法确认，请核对原进程。未重启 Worker";
+const row=(store,id)=>store.db.query(
+  "SELECT terminals.*,launcher,pid,sid,state,seen FROM terminals JOIN owners USING(id,token) WHERE id=?"
+).get(id);
+export const hasTerminal=(store,id)=>!!row(store,id);
+
+async function locate(store,id,entry,signal) {
+  const ticket=store.run("show",{id});
+  must(ticket.session && !ticket.handoff,"需要已绑定的原会话");
+  const sid=ticket.session.id;
+  let child, failure;
+  if(ticket.presence==="offline") {
+    must(entry && ticket.historyFilePresent,"原会话不可用");
+    const name="osa-"+randomUUID();
+    const pipe=process.platform==="win32" ? "\\\\.\\pipe\\"+name : join(tmpdir(),name+".sock");
+    const env={...process.env,OSA_HOME:store.home,OSA_PIPE:pipe,OSA_HOST_SID:sid,
+      OSA_SECRET:randomBytes(32).toString("hex")};
+    if(env.OSA_OMP_CLI) env.OSA_OMP_CLI=resolve(env.OSA_OMP_CLI);
+    child=spawn("node",[host,process.execPath,entry,"hosted-worker",id],{
+      env,detached:true,windowsHide:true,stdio:"ignore",
+    });
+    child.once("error",()=>{failure="无法启动终端宿主，请检查 Node.js 和 node-pty";});
+    child.unref();
+  } else must(hasTerminal(store,id),"原会话由其他进程占用或待核对，请先查看工单");
+  // Concurrent opens may start two launchers. Only the SQLite reservation winner
+  // can start OMP. Both clients discover that same generation.
+  const deadline=Date.now()+30000;
+  while(Date.now()<deadline) {
+    signal.throwIfAborted();
+    const r=row(store,id);
+    if(r && r.state!=="starting") {
+      must(r.state==="online" && r.sid===sid && store.run("show",{id}).presence==="online",lost);
+      return r;
+    }
+    if(!r && (failure || child?.exitCode!=null || child?.signalCode))
+      throw Error(failure || "终端启动失败，请核对原会话、目录占用和本机 OMP 环境");
+    await Bun.sleep(100);
+  }
+  throw Error("等待终端绑定超时，请刷新工单核对占用");
+}
+
+export async function linkTerminal({store,id,entry,signal,receive,closed}) {
+  const r=await locate(store,id,entry,signal);
+  signal.throwIfAborted();
+  const socket=connect(r.pipe);
+  const nonce=randomBytes(32).toString("hex");
+  const proof=role=>createHmac("sha256",r.secret).update(role+":"+nonce).digest("hex");
+  let ready=false, buffer="", failure;
+  const stop=()=>socket.destroy();
+  const fail=()=>{failure=lost;stop();};
+  const timer=setTimeout(fail,10000);
+  const valid=()=>{
+    const current=row(store,id);
+    return current?.token===r.token && current.pipe===r.pipe && current.secret===r.secret &&
+      ownerPresence(current)==="online" && current.pid===r.pid &&
+      current.sid===r.sid && current.launcher===r.launcher && store.get(id).session?.id===r.sid;
+  };
+  const watch=setInterval(()=>{try {if(!valid()) fail();} catch {fail();}},2000);
+  signal.addEventListener("abort",stop,{once:true});
+  socket.once("close",()=>{
+    clearTimeout(timer);
+    clearInterval(watch);
+    signal.removeEventListener("abort",stop);
+    closed(failure || (!ready ? lost : undefined));
+  });
+  socket.on("error",fail);
+  const send=frame=>socket.write(JSON.stringify(frame)+"\n");
+  socket.once("connect",()=>send({type:"hello",nonce,proof:proof("client")}));
+  socket.setEncoding("utf8");
+  socket.on("data",chunk=>{
+    try {
+      buffer+=chunk;
+      let end;
+      while((end=buffer.indexOf("\n"))>=0) {
+        const frame=JSON.parse(buffer.slice(0,end));
+        buffer=buffer.slice(end+1);
+        if(!ready) {
+          must(frame.type==="snapshot" && frame.proof===proof("host") && frame.pid===r.launcher && valid(),lost);
+          clearTimeout(timer);
+          ready=true;
+          delete frame.proof;
+        }
+        receive(frame);
+      }
+      must(buffer.length<8*1024*1024,lost);
+    } catch {fail();}
+  });
+  return frame=>{
+    if(!ready || socket.destroyed) return;
+    try {if(!valid() || socket.writableLength>512*1024) return fail();}
+    catch {return fail();}
+    if(frame?.type==="input" && typeof frame.data==="string" && frame.data.length<=65536)
+      send({type:"input",data:frame.data});
+    else if(frame?.type==="resize" && Number.isInteger(frame.cols) && Number.isInteger(frame.rows))
+      send({type:"resize",cols:frame.cols,rows:frame.rows});
+    else if(["claim","release"].includes(frame?.type)) send({type:frame.type});
+  };
+}
+
+export async function attachConsole(store,id) {
+  const {stdin,stdout}=process;
+  must(stdin.isTTY && stdout.isTTY,"接入托管终端需要交互式终端");
+  const controller=new AbortController();
+  let writer=false, send, finish;
+  const done=new Promise(resolve=>{finish=resolve;});
+  const resize=()=>{if(writer) send?.({type:"resize",cols:stdout.columns,rows:stdout.rows});};
+  const input=data=>{
+    for(const part of data.split(/([\x1d\x07])/)) {
+      if(part==="\x1d") return finish();
+      if(part==="\x07") send?.({type:writer?"release":"claim"});
+      else if(writer && part) send?.({type:"input",data:part});
+    }
+  };
+  const raw=stdin.isRaw;
+  try {
+    stdin.setRawMode(true);
+    stdin.setEncoding("utf8");
+    stdin.on("data",input).once("end",finish).resume();
+    stdout.on("resize",resize);
+    send=await linkTerminal({store,id,signal:controller.signal,closed:finish,receive(frame){
+      if(["snapshot","control"].includes(frame.type)) {
+        writer=frame.writer;
+        resize();
+        process.stderr.write("\r\n[OSA "+(writer?"可输入":"只读")+" · Ctrl+G 切换输入权 · Ctrl+] 断开]\r\n");
+      }
+      if(["snapshot","output"].includes(frame.type)) stdout.write(frame.data);
+      if(frame.type==="exit") finish();
+    }});
+    const error=await done;
+    if(error) throw Error(error);
+  } finally {
+    controller.abort();
+    stdout.off("resize",resize);
+    stdin.off("data",input).off("end",finish).pause();
+    stdin.setRawMode(raw);
+    stdout.write("\x1b[?1049l\x1b[?25h\x1b[0m\r\n");
+  }
+}

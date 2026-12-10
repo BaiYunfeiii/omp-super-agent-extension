@@ -29,6 +29,19 @@ function exercise(fn) {
   }
 }
 
+test("Gateway startup fences an abandoned running action once and keeps its ownership evidence",()=>exercise(({api,user,w,id,token})=>{
+  user("run");
+  const job=w("claim");
+  api.checkLostWorkers();
+  const t=user("show");
+  expect(t.phase).toBe("check");
+  expect(t.pending[0]).toMatchObject({action:job.action,state:"check"});
+  expect(api.owner(id)).toMatchObject({token,state:"unknown"});
+  expect(()=>w("claim")).toThrow();
+  api.checkLostWorkers();
+  expect(user("show").rev).toBe(t.rev);
+}));
+
 test("P5 interrupted action needs separate release and evidence; retry has a fresh ID",()=>exercise(({api,user,w,exit,id,token})=>{
   user("run");
   const job=w("claim");

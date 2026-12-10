@@ -7,7 +7,7 @@ const entry = fileURLToPath(new URL("../bin/osa.mjs", import.meta.url));
 const queueOperations = new Set(["run", "answer", "confirm", "resume", "clue", "feedback", "reconcile"]);
 
 export function shouldWakeDispatcher(operation, ticket) {
-  return queueOperations.has(operation) && ticket?.delegation && ticket.presence === "offline" &&
+  return queueOperations.has(operation) && (ticket?.delegation || ticket?.listenerWake) && ticket.presence === "offline" &&
     ticket.pending.some(job => job.state === "queued");
 }
 

@@ -54,7 +54,8 @@ function column(t) {
 }
 function summary(t) {
   const lane=column(t);
-  const label=lane==="queue" && t.pending.some(action=>action.state==="queued") ? "排队" :
+  const label=t.presence==="unknown" ? "占用待核对" :
+    lane==="queue" && t.pending.some(action=>action.state==="queued") ? "排队" :
     lane==="queue" && t.phase==="working" ? "待继续" :
     lane==="running" && t.presence==="starting" ? "启动中" : phaseLabel(t);
   return {id:t.id,project:t.project,goal:t.goal,phase:t.phase,column:lane,label,presence:t.presence,

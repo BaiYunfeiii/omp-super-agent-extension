@@ -297,6 +297,20 @@ code { overflow-wrap: anywhere; }
   gap: 10px;
 }
 .ticket-meta > span { display: inline-flex; align-items: center; gap: 8px; color: var(--muted); }
+.terminal-actions { display: flex; flex-wrap: wrap; gap: 8px; }
+.live-terminal { min-width: 0; }
+.side-dialog:has(.live-terminal) { width: min(100vw,1080px); }
+.live-terminal p { color: var(--muted); font-size: .92rem; }
+.live-terminal strong { color: var(--navy); }
+.terminal-viewport {
+  min-width: 0;
+  height: clamp(270px,55dvh,730px);
+  overflow: auto;
+  background: #111820;
+  border-radius: 6px;
+}
+.terminal-viewport .xterm { padding: 8px; }
+.terminal-viewport .xterm textarea { min-height: 0; padding: 0; resize: none; }
 .ticket-reason { color: var(--muted); overflow-wrap: anywhere; }
 .detail-section {
   display: grid;

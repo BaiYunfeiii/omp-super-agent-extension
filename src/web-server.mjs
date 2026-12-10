@@ -6,11 +6,13 @@ import {openWorkerTerminal} from "./desktop.mjs";
 import {shouldWakeDispatcher, startDispatcher} from "./start-dispatcher.mjs";
 import {applySettings, boardData, settingsData, ticketData, workbenchAction} from "./workbench-data.mjs";
 import {createWebDispatch} from "./web-dispatch.mjs";
+import {hasTerminal,linkTerminal} from "./terminal-client.mjs";
+import {httpInbox} from "./http-inbox.mjs";
 
 const sessionLifetime=12*60*60;
 const contentPolicy=[
   "default-src 'self'", "base-uri 'none'", "frame-ancestors 'none'", "form-action 'self'",
-  "object-src 'none'", "img-src 'self'",
+  "object-src 'none'", "img-src 'self'", "style-src 'self' 'unsafe-inline'",
 ].join("; ");
 
 function secret() { return randomBytes(32).toString("base64url"); }
@@ -38,11 +40,13 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
   let sessionDeadline=0, used=false, origin;
   const app=new Hono();
   const dispatch=createWebDispatch({store,command,entry});
+  const inbox=httpInbox({store});
   const authenticated=c=>Date.now()<sessionDeadline && matches(getCookie(c,sessionName),session);
   const error=(c,message,status)=>c.json({error:message},status);
 
   app.use("*",async(c,next)=>{
     if(c.req.header("host")!==new URL(origin).host) return error(c,"请求地址与本机工作台不匹配",403);
+    if(c.req.path==="/inbox" && c.req.method==="POST") return inbox(c);
     const incomingOrigin=c.req.header("origin");
     const writing=!["GET","HEAD"].includes(c.req.method);
     if((incomingOrigin && incomingOrigin!==origin) || (writing && incomingOrigin!==origin))
@@ -85,7 +89,8 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
       if(Object.keys(input).length!==1) return error(c,"打开会话只接受工单编号",400);
       const ticket=store.run("show",{id});
       if(!ticket.session || !ticket.historyFilePresent) return error(c,"工单还没有可打开的原会话",409);
-      if(ticket.presence!=="offline") return error(c,"会话仍在使用或占用不明。请回到已有窗口，或等后台释放后再打开",409);
+      if(ticket.presence!=="offline" && !(ticket.presence==="online" && hasTerminal(store,ticket.id)))
+        return error(c,"会话仍在使用或占用不明。请回到已有窗口，或等后台释放后再打开",409);
       await openNative({id:ticket.id,entry,home:store.home});
       return c.json({opened:true});
     }
@@ -118,14 +123,53 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
   app.notFound(c=>error(c,"此页面不存在",404));
   app.onError((failure,c)=>error(c,failure.message||"工作台操作失败",400));
 
-  const server=Bun.serve({hostname:"127.0.0.1",port,fetch:app.fetch,maxRequestBodySize:2*1024*1024});
+  const connections=new Set();
+  function finish(ws,message) {
+    if(!connections.delete(ws)) return;
+    clearTimeout(ws.data.expire);
+    ws.data.controller.abort();
+    if(ws.readyState===1) {
+      if(message) ws.send(JSON.stringify({type:"error",message}));
+      ws.close();
+    }
+  }
+  const server=Bun.serve({hostname:"127.0.0.1",port,maxRequestBodySize:2*1024*1024,
+    fetch(req,server) {
+      if(req.headers.get("upgrade")?.toLowerCase()!=="websocket") return app.fetch(req);
+      const route=/^\/api\/tickets\/(T[1-9]\d*)\/terminal$/.exec(new URL(req.url).pathname);
+      if(!route || req.method!=="GET" || req.headers.get("host")!==new URL(origin).host ||
+         req.headers.get("origin")!==origin || Date.now()>=sessionDeadline ||
+         !matches(new Bun.CookieMap(req.headers.get("cookie") || "").get(sessionName),session))
+        return new Response(null,{status:403});
+      if(!server.upgrade(req,{data:{id:route[1],controller:new AbortController()}}))
+        return new Response(null,{status:400});
+    },
+    websocket:{
+      maxPayloadLength:131072,backpressureLimit:8*1024*1024,closeOnBackpressureLimit:true,
+      open(ws) {
+        connections.add(ws);
+        ws.data.expire=setTimeout(()=>finish(ws,"登录已失效"),Math.max(0,sessionDeadline-Date.now()));
+        linkTerminal({store,entry,id:ws.data.id,signal:ws.data.controller.signal,
+          receive:frame=>{if(ws.send(JSON.stringify(frame))===0) finish(ws);},
+          closed:message=>finish(ws,message),
+        }).then(send=>{ws.data.send=send;},e=>finish(ws,e.message));
+      },
+      message(ws,data) {
+        if(Date.now()>=sessionDeadline) return finish(ws,"登录已失效");
+        try {ws.data.send?.(JSON.parse(data));}
+        catch {finish(ws,"终端请求失败，请重新连接");}
+      },
+      close(ws) {finish(ws);},
+    },
+  });
   origin="http://127.0.0.1:"+server.port;
-  try {await dispatch.start();}
+  try {store.checkLostWorkers();await dispatch.start();}
   catch(failure) {server.stop(true);throw failure;}
   return {
     origin,
     url:origin+"/#token="+login,
     async close() {
+      for(const ws of connections) finish(ws);
       server.stop(true);
       await dispatch.close();
     },

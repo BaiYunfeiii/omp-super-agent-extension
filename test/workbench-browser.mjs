@@ -46,6 +46,7 @@ const wrapper=join(root,"omp.mjs");
 const store=openStore(state);
 let browser, app, tty, ttyExit, ttyEnded=false, terminal="", allowResult=false, followUp;
 let requested=0, submission;
+let waitingOnGateway=false, finishOffline=false;
 const compatibility="导出模块兼容性 PoC", discussion="同步脚本调研";
 const question="请选择同步策略";
 
@@ -87,6 +88,15 @@ const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req) {
     followUp=JSON.stringify(messages);
     return modelReply({content:"原生会话追问已回答"});
   }
+  if(names.includes("osa_work") && content.includes("GATEWAY_LONG_TASK")) {
+    waitingOnGateway=true;
+    while(!finishOffline) await Bun.sleep(75);
+    return modelReply({content:"OFFLINE_PROGRESS_OK"});
+  }
+  if(names.includes("osa_work") && content.includes("AFTER_RECONNECT"))
+    return modelReply({content:"RECONNECTED_OK"});
+  if(names.includes("osa_work") && content.includes("LOCAL_CONTROL"))
+    return modelReply({content:"LOCAL_INPUT_OK"});
   if(!content.includes("OSA_WORK ") || !names.includes("osa_work")) return modelReply({content:"测试会话"});
   if(content.includes(compatibility)) {
     while(!allowResult) await Bun.sleep(75);
@@ -124,6 +134,128 @@ async function saveSetting(page,label) {
   await click(page,label);
   const result=await observed;
   assert.equal(result.ok(),true,await result.text());
+}
+
+// The browser and loopback model stay alive while only the actual Gateway is killed.
+async function verifyGateway(context,id,PtySession,observe) {
+  let gateway, local, localExit, localOutput="";
+  const ticket=()=>store.run("show",{id});
+  const identity=()=>({pid:ticket().owner?.pid,launcher:ticket().owner?.launcher,sid:ticket().session.id});
+  const original=ticket().session.id;
+  async function stop() {
+    if(!gateway) return;
+    gateway.kill("SIGKILL");
+    await gateway.exited;
+    gateway=null;
+  }
+  async function connect() {
+    gateway=Bun.spawn([process.execPath,entry,"web","--no-open"],{
+      cwd:root,env:process.env,stdout:"pipe",stderr:"inherit",
+    });
+    let output="";
+    const reader=gateway.stdout.getReader();
+    try {
+      while(!output.includes("\n")) {
+        const {done,value}=await reader.read();
+        assert.ok(!done,"Gateway exited before login");
+        output+=Buffer.from(value).toString();
+      }
+    } finally {reader.releaseLock();}
+    const page=await context.newPage();
+    observe(page);
+    await page.goto(output.split("\n")[0].trim());
+    await page.getByRole("region",{name:"已完成"}).getByText(compatibility,{exact:true}).click();
+    await click(page,"打开网页终端");
+    await page.getByText("可输入",{exact:true}).waitFor({timeout:45_000});
+    return page;
+  }
+  const screen=(page,marker)=>page.locator(".xterm-rows").filter({hasText:marker}).waitFor();
+  async function send(page,line) {
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.type(line);
+    await page.keyboard.press("Enter");
+  }
+  try {
+    let page=await connect();
+    await until(()=>ticket().presence==="online","hosted OMP binds");
+    const before=identity();
+    assert.ok(before.pid && before.launcher && before.sid===original);
+    await send(page,"GATEWAY_LONG_TASK");
+    await until(()=>waitingOnGateway,"real OMP started slow request");
+    await stop();
+    finishOffline=true;
+    await until(()=>store.run("transcript",{id}).messages.some(m=>m.role==="assistant" &&
+      m.text.includes("OFFLINE_PROGRESS_OK")),"Worker saves response while Gateway is dead");
+    assert.deepEqual(identity(),before);
+    await page.close();
+    page=await connect();
+    await screen(page,"OFFLINE_PROGRESS_OK");
+    assert.deepEqual(identity(),before);
+    await send(page,"AFTER_RECONNECT");
+    await screen(page,"RECONNECTED_OK");
+    await shot(page,"gateway-reconnected");
+    console.log("PASS killed osa web, offline OMP progress, restored screen and follow-up",before);
+
+    local=new PtySession();
+    localExit=local.startArgv({application:process.execPath,cwd:root,env:process.env,cols:140,rows:42,
+      timeoutMs:55_000,args:[entry,"worker",id]},(error,chunk)=>{
+      localOutput=(localOutput+(error || chunk)).slice(-64000);
+    });
+    await until(()=>stripVTControlCharacters(localOutput).includes("RECONNECTED_OK"),"CLI joins existing screen");
+    assert.match(localOutput,/只读/);
+    await click(page,"释放输入权");
+    await page.getByRole("region",{name:"OMP 网页终端"}).getByText("只读",{exact:true}).waitFor();
+    local.write("\x07");
+    await until(()=>localOutput.includes("可输入"),"CLI acquires input after browser release");
+    local.write("LOCAL_CONTROL\r");
+    await screen(page,"LOCAL_INPUT_OK");
+    local.write("\x1d");
+    assert.equal((await localExit).exitCode,0);
+    local=null;
+    await click(page,"申请输入权");
+    await page.getByText("可输入",{exact:true}).waitFor();
+    const detail=page.url();
+    await page.close();
+    page=await context.newPage();
+    observe(page);
+    await page.goto(detail);
+    await click(page,"打开网页终端");
+    await page.getByText("可输入",{exact:true}).waitFor();
+    await screen(page,"LOCAL_INPUT_OK");
+    assert.deepEqual(identity(),before);
+    await send(page,"/quit");
+    await until(()=>ticket().presence==="offline","explicit quit releases hosted OMP");
+    console.log("PASS browser and local input transfer, detach and reattach, clean quit");
+
+    await click(page,"断开终端");
+    await click(page,"打开网页终端");
+    await page.getByText("可输入",{exact:true}).waitFor({timeout:45_000});
+    assert.equal(identity().sid,original);
+    assert.notEqual(identity().pid,before.pid);
+    // Wait for the poll that observes the new bind before submitting a revisioned action.
+    await page.waitForResponse(r=>r.url().endsWith("/api/tickets/"+id) && r.status()===200);
+    const reopen=actionResponse(page,"reopen");
+    await click(page,"重开工单");
+    assert.ok((await reopen).ok());
+    await click(page,"停止工单");
+    const stopped=actionResponse(page,"stop");
+    await click(page,"确认");
+    assert.ok((await stopped).ok());
+    await until(()=>ticket().phase==="stopped" && ticket().presence==="offline","stop closes hosted OMP");
+    await page.close();
+    console.log("PASS clean resume with original session, stop releases hosted Worker");
+  } finally {
+    finishOffline=true;
+    if(local?.pid()) local.kill();
+    await localExit;
+    await stop();
+    // A failed assertion must not leave this fixture's detached OMP holding its files.
+    const owner=ticket().owner;
+    if(owner?.pid) {
+      try {process.kill(owner.pid,"SIGKILL");} catch {}
+      await until(()=>!ticket().owner || ticket().presence==="unknown","fixture Worker stopped",5000);
+    }
+  }
 }
 
 function removeFixture(fixture) {
@@ -346,6 +478,10 @@ try {
   assert.equal(store.run("show",{id:unsettled}).phase,"check");
   await click(page,"看板");
   await page.getByRole("region",{name:"待我处理"}).getByText("中断核对演练",{exact:true}).waitFor();
+  await page.close();
+  await app.close();
+  app=null;
+  await verifyGateway(context,primary.id,PtySession,observe);
   assert.deepEqual(clientErrors,[]);
   console.log("PASS browser settings, real Router dispatch and stable replay, closed-tab PoC, same native session and follow-up, answer, acceptance, feedback, and live permissions tightening and reconciliation visibility");
 } finally {

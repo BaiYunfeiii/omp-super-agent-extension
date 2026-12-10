@@ -73,7 +73,7 @@ export function createWebDispatch({store,command,entry,runtime=process.execPath,
       const pending=store.run("dispatch.jobs").filter(ticket=>shouldWakeDispatcher("run",ticket));
       if(pending.length) {
         const webIds=new Set(store.run("web.list").map(receipt=>receipt.requestId));
-        const requestIds=new Set(pending.map(ticket=>ticket.delegation.requestId).filter(id=>webIds.has(id)));
+        const requestIds=new Set(pending.map(ticket=>ticket.delegation?.requestId).filter(id=>webIds.has(id)));
         await wakeWorkers(requestIds);
       }
     }

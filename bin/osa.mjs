@@ -9,6 +9,7 @@ import {runDispatcher} from "../src/dispatcher.mjs";
 import {notifyDesktop} from "../src/desktop.mjs";
 import {shouldWakeDispatcher,startDispatcher} from "../src/start-dispatcher.mjs";
 import {waitForWorker} from "../src/worker-rpc.mjs";
+import {attachConsole,hasTerminal} from "../src/terminal-client.mjs";
 
 const base=resolve(import.meta.dir,"..");
 const entry=join(base,"bin","osa.mjs");
@@ -16,12 +17,16 @@ const bundled=join(base,".runtime","node_modules","@oh-my-pi","pi-coding-agent",
 const script=process.env.OSA_OMP_CLI ? resolve(process.env.OSA_OMP_CLI) : bundled;
 const command=existsSync(script) ? [process.execPath,script] : [process.platform==="win32" ? "omp.exe" : "omp"];
 async function web(store,args) {
-  const flags=new Set(args);
-  must(args.every(arg=>arg==="--no-open") && flags.size===args.length,"工作台支持 web 或 web --no-open");
+  let port=0, noOpen=false;
+  for(let i=0;i<args.length;i++) {
+    if(args[i]==="--no-open" && !noOpen) noOpen=true;
+    else if(args[i]==="--port" && !port && /^[1-9]\d{0,4}$/.test(args[i+1]) && +args[i+1]<=65535) port=+args[++i];
+    else throw Error("工作台支持 web [--no-open] [--port 端口]");
+  }
   const {startWorkbench}=await import("../src/web-server.mjs");
-  const app=await startWorkbench({store,command,entry,assets:join(base,"web-dist")});
+  const app=await startWorkbench({store,command,entry,port,assets:join(base,"web-dist")});
   console.log(app.url);
-  if(!flags.has("--no-open")) {
+  if(!noOpen) {
     const launcher=process.platform==="win32"?"explorer.exe":process.platform==="darwin"?"open":"xdg-open";
     const browser=spawn(launcher,[app.url],{windowsHide:true,stdio:"ignore"});
     browser.once("error",()=>console.error("请在浏览器中打开上方的工作台链接"));
@@ -50,10 +55,10 @@ function lease(id) {
     return v.held.includes(id) ? "held" : v.unknown.includes(id) ? "unknown" : "free";
   } catch { return "unknown"; }
 }
-async function launch(store,id,background=false) {
+async function launch(store,id,background=false,terminal) {
   const expected=id ? store.get(id).session?.id : null;
   if(background && store.owner(id)) return {busy:true};
-  const actor={kind:"launcher",pid:process.pid,expected,lease:lease(expected),background};
+  const actor={kind:"launcher",pid:process.pid,expected,lease:lease(expected),background,terminal};
   let reservation;
   try {
     reservation=id ? store.run("reserve",{id},actor) : null;
@@ -70,6 +75,7 @@ async function launch(store,id,background=false) {
   const env={...process.env,PI_AUTO_QA:"0",OSA_HOME:store.home,OSA_ROLE:id?"worker":"router",
     OSA_TICKET:id||"",OSA_TOKEN:reservation?.token||"",OSA_LAUNCHER:String(process.pid),
     OSA_DISPATCH_RUNTIME:process.execPath,OSA_ENTRY:entry,...(process.env.OSA_OMP_CLI ? {OSA_OMP_CLI:script} : {})};
+  env.OSA_HOSTED=terminal?"1":"0";
   let clean=false, child;
   try {
     child=spawn(exe,args,{cwd:reservation?.ticket.dir || process.cwd(),env,
@@ -85,7 +91,8 @@ async function launch(store,id,background=false) {
       const owner=store.owner(id);
       const exitedBeforeBind=background && owner?.state==="starting" && !owner.pid &&
         (child?.exitCode!=null || child?.signalCode!=null);
-      store.run("exit",{id,clean:clean || !child?.pid || exitedBeforeBind},{...actor,token:reservation.token});
+      const result=store.run("exit",{id,clean:clean || !child?.pid || exitedBeforeBind},{...actor,token:reservation.token});
+      if(!background && shouldWakeDispatcher("run",result)) await startDispatcher(process.execPath,store.home);
     }
   }
 }
@@ -103,7 +110,20 @@ async function main() {
       }
       return await launch(store,null);
     }
-    if(cmd==="worker") return await launch(store,text(args[0],"工单 ID"));
+    if(cmd==="hosted-worker") {
+      const {OSA_PIPE:pipe,OSA_SECRET:secret,OSA_HOST_SID:sid}=process.env;
+      // Lease probes, Git and OMP all inherit the launcher environment.
+      delete process.env.OSA_SECRET;
+      delete process.env.OSA_PIPE;
+      delete process.env.OSA_HOST_SID;
+      must(pipe && secret && sid,"缺少托管会话信息");
+      return await launch(store,text(args[0],"工单 ID"),false,{pipe,secret,sid});
+    }
+    if(cmd==="worker") {
+      const id=text(args[0],"工单 ID");
+      if(hasTerminal(store,id)) return await attachConsole(store,id);
+      return await launch(store,id);
+    }
     if(cmd==="dispatch") {
       await runDispatcher({
         store, runWorker:ticket=>launch(store,ticket.id,true),

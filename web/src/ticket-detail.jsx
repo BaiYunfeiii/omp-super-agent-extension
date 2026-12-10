@@ -1,6 +1,8 @@
-import React, { useState } from "react";
+import React, { lazy, Suspense, useState } from "react";
 import { api, pathId, useResource } from "./api.js";
 import { DateLabel, Dialog, Icon, Notice, SafeMarkdown } from "./ui.jsx";
+
+const TicketTerminal=lazy(()=>import("./ticket-terminal.jsx"));
 
 const eventNames = {
   create:"你 · 提交工单",run:"工单已排队",reserve:"Worker · 准备启动",bind:"Worker · 会话已连接",
@@ -135,6 +137,7 @@ export function TicketDetail({id,onClose,onBoardChange,onProjectSettings}) {
   const resource=useResource(basePath,{interval:1800});
   const ticket=resource.data?.ticket;
   const [tab,setTab]=useState("history");
+  const [terminal,setTerminal]=useState(false);
   const [more,setMore]=useState({});
   const [loadingMore,setLoadingMore]=useState(false);
   const [busy,setBusy]=useState(false);
@@ -198,10 +201,18 @@ export function TicketDetail({id,onClose,onBoardChange,onProjectSettings}) {
     {ticket && <div className="ticket-detail">
       <div className="ticket-meta">
         <span>{ticket.project} / {ticket.id} <span className={"badge "+(ticket.column==="attention"?"amber":"neutral")}>{ticket.label}</span></span>
-        <button type="button" className="button" onClick={()=>mutate({action:"open"})} disabled={busy}>
-          <Icon name="terminal" size={17}/>打开原生 OMP
-        </button>
+        <div className="terminal-actions">
+          {!terminal && <button type="button" className="button" disabled={!ticket.hasSession}
+            title={ticket.hasSession?"连接本单的 OMP 终端":"等待 Worker 建立会话"}
+            onClick={()=>setTerminal(true)}><Icon name="terminal" size={17}/>打开网页终端</button>}
+          <button type="button" className="button" onClick={()=>mutate({action:"open"})} disabled={busy || !ticket.hasSession}>
+            打开原生 OMP
+          </button>
+        </div>
       </div>
+      {terminal && <Suspense fallback={<p role="status">正在加载终端…</p>}>
+        <TicketTerminal path={basePath+"/terminal"} onClose={()=>setTerminal(false)}/>
+      </Suspense>}
       {ticket.reason && <p className="ticket-reason">{ticket.reason}</p>}
       {ticket.question && <section className="detail-section question">
         <h3>等待答复 <span className="ticket-id">{ticket.question.id}</span></h3>

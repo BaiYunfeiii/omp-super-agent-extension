@@ -106,6 +106,14 @@ export default function superAgent(pi) {
       }
     } catch(e) {
       if(worker && !ctx.isIdle()) ctx.abort();
+      // A stopped hosted terminal no longer accepts keyboard input, including /quit.
+      if(worker && process.env.OSA_HOSTED==="1" && ctx.isIdle()) {
+        const owner=state().owner(ticket);
+        if(owner?.token===process.env.OSA_TOKEN && owner.state==="stopping") {
+          ctx.shutdown();
+          return;
+        }
+      }
       ctx.ui.setStatus("osa","暂停 · "+e.message);
       ctx.ui.setWidget("osa",["已暂停 · "+e.message+"。请核对工单或退出此终端。"]);
       last="";

@@ -220,7 +220,8 @@ function ingest(api,p) {
   const old=db.query("SELECT * FROM inbound WHERE source=? AND space=? AND event=?")
     .get(c.source,e.space,e.eventId);
   if(old) {
-    must(old.payload===payload,"相同事件 ID 内容冲突，请核对来源");
+    if(old.payload!==payload) throw Object.assign(Error("相同事件 ID 内容冲突，请核对来源"),
+      {code:"OSA_EVENT_CONFLICT"});
     const {wakeCandidate,...prior}=JSON.parse(old.result);
     return {...prior,receiptId:old.receipt,duplicate:true};
   }

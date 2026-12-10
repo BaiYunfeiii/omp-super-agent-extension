@@ -4,6 +4,20 @@ import {basename,dirname,join,resolve} from "node:path";
 import {tmpdir} from "node:os";
 import {openStore} from "../src/store.mjs";
 import {startWorkbench} from "../src/web-server.mjs";
+import {connect} from "node:net";
+
+function upgrade(origin,headers) {
+  const url=new URL(origin);
+  return new Promise((resolve,reject)=>{
+    const socket=connect(Number(url.port),url.hostname,()=>{
+      socket.write(["GET /api/tickets/T1/terminal HTTP/1.1","Connection: Upgrade","Upgrade: websocket",
+        "Sec-WebSocket-Version: 13","Sec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==",
+        ...Object.entries({Host:url.host,...headers}).map(([key,value])=>key+": "+value),"",""].join("\r\n"));
+    });
+    socket.once("error",reject);
+    socket.once("data",bytes=>{socket.destroy();resolve(Number(bytes.toString().split(" ")[1]));});
+  });
+}
 
 test("server checks local host, origin and browser session before applying an operation",async ()=>{
   const temp=resolve(tmpdir()), root=mkdtempSync(join(temp,"osa-web-server-"));
@@ -29,6 +43,11 @@ test("server checks local host, origin and browser session before applying an op
     expect(cookie.toLowerCase()).toContain("samesite=strict");
     expect((await request("/api/login",{method:"POST",headers,body})).status).toBe(401);
     const auth={...headers,Cookie:cookie.split(";")[0]};
+    expect(await upgrade(app.origin,{Cookie:auth.Cookie})).toBe(403);
+    expect(await upgrade(app.origin,{Origin:app.origin})).toBe(403);
+    expect(await upgrade(app.origin,{...auth,Origin:"https://example.org"})).toBe(403);
+    expect(await upgrade(app.origin,{...auth,Host:"example.org"})).toBe(403);
+    expect(await upgrade(app.origin,auth)).toBe(101);
     const register=await request("/api/projects",{
       method:"POST",headers:auth,body:JSON.stringify({name:"fixture",root:project}),
     });
