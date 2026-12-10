@@ -145,6 +145,8 @@ export function reconcile(api,t,p) {
     .run(p.result==="done"?"done":"cancelled",job.action);
   const remaining=pending(api.db,t.id);
   t.phase=duringStop?"stopped":remaining.length?"check":t.hold?"paused":t.question?"waiting":"paused";
+  if(!duringStop && !t.hold && !t.question && !t.block && !t.handoff &&
+    remaining.length && remaining.every(row=>row.state==="queued")) t.phase="working";
   t.reason="已记录核对依据："+evidence;
   if(p.result==="retry") {
     t.phase="working";

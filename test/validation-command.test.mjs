@@ -8,6 +8,7 @@ import {configureAccess} from "../src/access.mjs";
 import {runValidationCommand} from "../src/validation-command.mjs";
 import {initWorkflow,pending} from "../src/workflow.mjs";
 import {prepareWorkspace} from "../src/workspace.mjs";
+import {initReportGuard,submitWorkerReport} from "../src/report-guard.mjs";
 
 async function fixture(args,check) {
   const parent=resolve(tmpdir()),root=mkdtempSync(join(parent,"osa-validation-")),db=new Database(":memory:");
@@ -59,6 +60,24 @@ test("a running command is stopped and left for reconciliation when revoked",asy
     await expect(job).rejects.toThrow("未授权");
     expect(ticket.phase).toBe("check");
     expect(pending(api.db,"T1").map(job=>job.state)).toEqual(["check","check"]);
+  });
+});
+
+test("a late validation exit preserves the report stop, command evidence and queued feedback",async()=>{
+  await fixture(["-e","setInterval(()=>{},1000)"],async({api,ticket,actor})=>{
+    initReportGuard(api.db);
+    const job=runValidationCommand(api,{id:"T1",name:"validate"},actor);
+    const command=pending(api.db,"T1").find(row=>row.detail.command);
+    api.db.query("INSERT INTO actions VALUES ('feedback','T1',1,'queued',NULL,?,?)")
+      .run(JSON.stringify({reason:"feedback"}),now());
+    for(let i=1;i<=3;i++)
+      expect(()=>submitWorkerReport(api,"T1",actor,"bad","turn")).toThrow(i+"/3");
+    await expect(job).rejects.toThrow();
+    expect(ticket.phase).toBe("check");
+    expect(ticket.reason).toContain("停止自动重试");
+    const rows=pending(api.db,"T1");
+    expect(rows.map(row=>row.state)).toEqual(["check","check","queued"]);
+    expect(rows[1].detail).toEqual(command.detail);
   });
 });
 

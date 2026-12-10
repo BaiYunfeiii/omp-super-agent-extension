@@ -1,4 +1,4 @@
-import React, { lazy, Suspense, useState } from "react";
+import React, { lazy, Suspense, useRef, useState } from "react";
 import { api, pathId, useResource } from "./api.js";
 import {workerTerminal} from "./worker-terminal.js";
 import { DateLabel, Dialog, Icon, Notice, SafeMarkdown } from "./ui.jsx";
@@ -6,6 +6,7 @@ import { DateLabel, Dialog, Icon, Notice, SafeMarkdown } from "./ui.jsx";
 const TicketTerminal=lazy(()=>import("./ticket-terminal.jsx"));
 
 const eventNames = {
+  "report-stopped":"交付连续失败，已停止重试",
   create:"你 · 提交工单",run:"工单已排队",reserve:"Worker · 准备启动",bind:"Worker · 会话已连接",
   progress:"Worker · 进度",ask:"Worker · 等待答复",answer:"你 · 已答复",propose:"已记录候选",
   pause:"工单已暂停",resume:"工单已放行",feedback:"你 · 补充反馈",clue:"你 · 提供线索",
@@ -53,6 +54,48 @@ function Delivery({delivery}) {
       <div><strong>验证结果</strong><SafeMarkdown>{delivery.checks}</SafeMarkdown></div>
     </div>}
     {delivery.files.length>0 && <ul className="delivery-files">{delivery.files.map(file=><li key={file}><code>{file}</code></li>)}</ul>}
+  </section>;
+}
+
+function ReportDraft({failure}) {
+  const field=useRef(null);
+  const [notice,setNotice]=useState("");
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText(failure.raw);
+      setNotice("已复制原始草稿");
+    } catch {
+      field.current?.focus();
+      field.current?.select();
+      setNotice("请手动复制已选中的草稿");
+    }
+  }
+  return <details className="report-draft">
+    <summary>第 {failure.attempt} 次提交 · 查看草稿（{failure.raw.length.toLocaleString()} 字符） <DateLabel date={failure.at}/></summary>
+    <p>{failure.error}</p>
+    <textarea ref={field} aria-label={"第 "+failure.attempt+" 次原始草稿"} readOnly
+      value={failure.raw} rows={7} spellCheck={false}/>
+    <div className="inline-actions">
+      <button className="button" type="button" onClick={copy}>复制原始草稿</button>
+      <span role="status">{notice}</span>
+    </div>
+  </details>;
+}
+
+function ReportFailures({failures,delivered,id}) {
+  if(!failures?.length) return null;
+  const drafts=failures.map(f=><ReportDraft key={f.at+"-"+f.attempt} failure={f}/>);
+  if(delivered) return <details className="report-archive">
+    <summary>查看此前未通过的草稿（{failures.length}）</summary>{drafts}
+  </details>;
+  const latest=failures[0];
+  return <section className="detail-section question report-failures" aria-label="交付校验">
+    <h3>{latest.stopped?"本轮交付已停止重试":"最近一次交付未通过"}</h3>
+    <p className="report-error">{latest.error}</p>
+    {latest.stopped && <p>补交前请先复制并保存完整草稿。运行 <code>osa inspect {id}</code> 查看未决动作。
+      若有待核对动作，确认 Worker 已退出并核实实际结果后，用 <code>osa reconcile</code> 逐项处理。
+      复制草稿不会提交或验收。</p>}
+    {drafts}
   </section>;
 }
 
@@ -234,6 +277,7 @@ export function TicketDetail({id,onClose,onBoardChange,onProjectSettings,onWorke
           onClick={()=>startForm("clue",{block:ticket.block.id})}>补充技术线索</button>}
       </section>}
       <Delivery delivery={ticket.delivery}/>
+      <ReportFailures failures={resource.data?.reportFailures} delivered={!!ticket.delivery} id={id}/>
       <div className="ticket-actions">
         {actions.includes("feedback") && <button className="button" disabled={busy}
           onClick={()=>startForm("feedback")}>{ticket.phase==="review"?"要求返工":"补充反馈"}</button>}

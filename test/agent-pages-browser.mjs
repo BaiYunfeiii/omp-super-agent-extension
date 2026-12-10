@@ -125,6 +125,7 @@ try {
   // Exercise old and new Gateway payloads without attaching to a real terminal.
   // The workbench-browser acceptance separately connects to a running OMP.
   let state={presence:"online",mode:"rpc",hosted:false,background:true,hasSession:true};
+  let failures;
   await page.route(app.origin+"/api/sessions/"+id,async route=>{
     const response=await route.fetch();
     await route.fulfill({response,json:{...await response.json(),...state}});
@@ -132,6 +133,7 @@ try {
   await page.route(app.origin+"/api/tickets/"+id,async route=>{
     const response=await route.fetch(),data=await response.json();
     data.ticket={...data.ticket,...state};
+    data.reportFailures=failures; // undefined exercises a Gateway predating draft recovery
     if(state.mode==="rpc") {
       delete data.ticket.mode;
       delete data.ticket.hosted;
@@ -154,6 +156,41 @@ try {
     assert.equal(await web.isEnabled(),enabled);
     assert.equal(await native.isEnabled(),enabled);
   }
+  const draft=JSON.stringify({summary:"<img src=x onerror=alert(1)>"+("证据".repeat(180)),checks:[]});
+  failures=[3,2,1].map(attempt=>({attempt,at:new Date().toISOString(),
+    error:"checks 需要非空字符串，收到数组",raw:attempt===1?draft:"{bad JSON",stopped:attempt===3}));
+  const failurePanel=dialog.getByRole("region",{name:"交付校验"});
+  await failurePanel.getByText("本轮交付已停止重试").waitFor();
+  await failurePanel.getByText("checks 需要非空字符串，收到数组").first().waitFor();
+  await failurePanel.getByText("osa inspect "+id).waitFor();
+  await failurePanel.getByText("osa reconcile",{exact:true}).waitFor();
+  assert.equal(await failurePanel.locator("details").count(),3);
+  assert.match(await failurePanel.locator("summary").first().innerText(),/第 3 次/);
+  await failurePanel.locator("summary").last().click();
+  const original=failurePanel.getByLabel("第 1 次原始草稿");
+  assert.equal(await original.inputValue(),draft);
+  assert.equal(await original.isEditable(),false);
+  assert.equal(await failurePanel.locator("img").count(),0);
+  // Keep the operator's real clipboard untouched, including on the denied path.
+  await page.evaluate(()=>Object.defineProperty(navigator,"clipboard",{
+    value:{writeText:async text=>{window.testCopied=text;}},configurable:true,
+  }));
+  await click("复制原始草稿");
+  await visible("已复制原始草稿");
+  assert.equal(await page.evaluate(()=>window.testCopied),draft);
+  await page.evaluate(()=>{navigator.clipboard.writeText=async()=>{throw Error("denied");};});
+  await click("复制原始草稿");
+  await visible("请手动复制已选中的草稿");
+  assert.equal(await original.evaluate(el=>el.value.slice(el.selectionStart,el.selectionEnd)),draft);
+  await checkWidth("report-draft-mobile");
+  state.delivery={version:"V1",summary:"已核对的报告",checks:"已核对",files:[]};
+  await dialog.getByRole("region",{name:"当前交付"}).waitFor();
+  assert.equal(await failurePanel.count(),0);
+  await dialog.getByText(/查看此前未通过的草稿/).click();
+  assert.equal(await dialog.locator(".report-archive .report-draft").count(),3);
+  delete state.delivery;
+  failures=undefined;
+  console.log("PASS report errors, stopped guidance, original draft copy, denied clipboard and valid delivery priority");
   await click("管理 Worker");
   await heading("Worker");
   await page.getByText(/可随时接入当前 Worker/).waitFor();

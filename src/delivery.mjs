@@ -1,6 +1,7 @@
 import {checkDir, directory, identity, inside, now, requireThat as must, text} from "./common.mjs";
 import {captureDelivery, prepareWorkspace, verifyWorkspace} from "./workspace.mjs";
 import {complete, hydrate, pending, worktreeWrite} from "./workflow.mjs";
+import {validateReport} from "./report-guard.mjs";
 
 // Preparation can create a branch. Call only after the ticket ID has committed, outside
 // any SQLite write transaction. A retry finds the same immutable workspace receipt.
@@ -54,6 +55,7 @@ function requireReady(api,op,p,a,t) {
   }
   must(!t.delivery && (a.kind==="local" ? ["open","working","paused"].includes(t.phase) : t.phase==="working"),
     "当前状态不能报告，请先核对或返工");
+  validateReport(p);
   const addressed=p.addressed ?? [];
   must(Array.isArray(addressed) && addressed.length===remaining.length &&
     remaining.every(id=>addressed.includes(id)),"请用 addressed 列出并在报告中回应全部未处理反馈 ID："+remaining.join(", "));

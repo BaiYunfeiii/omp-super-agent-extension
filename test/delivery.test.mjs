@@ -6,6 +6,7 @@ import {basename,dirname,join} from "node:path";
 import {openStore} from "../src/store.mjs";
 import {local} from "../src/common.mjs";
 import {deliver,prepareTicket} from "../src/delivery.mjs";
+import {submitWorkerReport,reportFailures} from "../src/report-guard.mjs";
 
 const parent=realpathSync.native(tmpdir()), fixtures=[];
 afterEach(()=>{
@@ -36,6 +37,99 @@ function bind(api,id) {
 const report=(api,id,params={},actor=local)=>
   api.run("report",{id,summary:"已检查",checks:"合成验证通过，未外发",...params},actor);
 const accept=(api,id,version,actor=local)=>api.run("accept",{id,version},actor);
+
+test("report errors identify the field and expected type before any delivery is created",()=>{
+  const {api,create}=fixture(),id=create();
+  for(const checks of [undefined,null,[],{},17,"  ","a\0b","x".repeat(16001)]) {
+    expect(()=>report(api,id,{checks})).toThrow(/report\.checks.*字符串.*JSON/);
+  }
+  expect(()=>report(api,id,{summary:[]})).toThrow("report.summary");
+  expect(()=>report(api,id,{files:"a"})).toThrow("report.files");
+  expect(()=>report(api,id,{addressed:[1]})).toThrow("report.addressed");
+  expect(api.get(id).delivery).toBeNull();
+  expect(reportFailures(api,id)).toEqual([]);
+});
+
+test("a corrected third report keeps the original write and pins its evidence exactly once",()=>{
+  const {api,create,root}=fixture(),id=create(),w=bind(api,id);
+  api.run("grant",{id,path:"result.txt"});
+  api.run("run",{id});
+  api.run("claim",{id},w);
+  api.run("write",{id,path:"result.txt",content:"original"},w);
+  const send=raw=>submitWorkerReport(api,id,w,raw,"turn");
+  expect(()=>send('{"summary":"original","checks":[]}')).toThrow("1/3");
+  api.run("progress",{id,text:"保留成果"},w);
+  expect(()=>send("invalid json")).toThrow("2/3");
+  const raw=JSON.stringify({summary:"original",checks:"已检查原文件，未上线"});
+  const v=send(raw).delivery;
+  expect(v.version).toBe("V1");
+  expect(v.files).toEqual(["result.txt"]);
+  expect(()=>send(raw)).toThrow();
+  expect(api.get(id).delivery.digest).toBe(v.digest);
+  expect(api.run("history",{id}).filter(e=>e.action==="write")).toHaveLength(1);
+  writeFileSync(join(root,"result.txt"),"changed");
+  expect(()=>accept(api,id,"V1")).toThrow("变化");
+});
+
+test("a stopped batch keeps queued feedback and requires reconciliation before a fresh claim",()=>{
+  const {api,create}=fixture(),id=create(),w=bind(api,id);
+  api.run("run",{id});
+  const job=api.run("claim",{id},w);
+  const send=()=>submitWorkerReport(api,id,w,"bad","turn");
+  expect(send).toThrow("1/3");
+  api.run("feedback",{id,text:"保留这条新反馈"});
+  expect(send).toThrow("2/3");
+  expect(send).toThrow("3/3");
+  expect(api.run("show",{id}).pending.map(j=>j.state)).toEqual(["check","queued"]);
+  expect(api.run("claim",{id},w)).toBeNull();
+  expect(()=>submitWorkerReport(api,id,w,'{"summary":"late","checks":"late"}',"turn")).toThrow();
+  expect(reportFailures(api,id)).toHaveLength(3);
+  api.run("exit",{id,clean:true},{...launch,token:w.token});
+  const next=api.run("reconcile",{id,rev:api.get(id).rev,action:job.action,result:"cancel",evidence:"已核对原稿"});
+  expect(next.phase).toBe("working");
+  expect(next.pending.map(j=>j.state)).toEqual(["queued"]);
+  expect(next.feedback[0].text).toBe("保留这条新反馈");
+  expect(send).toThrow();
+  expect(reportFailures(api,id)).toHaveLength(3);
+});
+
+test("manual chat stops without inventing an action and revocation cannot be overwritten",()=>{
+  const {api,create}=fixture(),id=create(),w=bind(api,id);
+  const send=()=>submitWorkerReport(api,id,w,"bad","manual");
+  expect(send).toThrow("1/3");
+  expect(send).toThrow("2/3");
+  expect(send).toThrow("3/3");
+  expect(api.run("show",{id})).toMatchObject({phase:"paused",pending:[]});
+  api.run("run",{id});
+  api.run("claim",{id},w);
+  expect(send).toThrow("1/3");
+  api.run("restrict",{id});
+  const restricted=api.get(id);
+  expect(send).toThrow();
+  expect(api.get(id)).toEqual(restricted);
+  expect(reportFailures(api,id)).toHaveLength(1);
+});
+
+test("an operator-supplied report survives clue review verbatim without bypassing the block or approval",()=>{
+  const {api,create}=fixture(),id=create();
+  const draft={summary:"完整正文\n"+"证据".repeat(2000),checks:"已验证代码，未运行浏览器",files:[],addressed:[]};
+  const {attachments:[item]}=api.run("attachment.add",{id,name:"report.json",text:JSON.stringify(draft)});
+  const w=bind(api,id);
+  const {block}=api.run("block",{id,text:"需要字段格式"},w);
+  api.run("clue",{id,block:block.id,text:"checks 是字符串"});
+  api.run("claim",{id},w);
+  const send=attachment=>submitWorkerReport(api,id,w,JSON.stringify({fromAttachment:attachment}),"turn");
+  expect(()=>send(item.id)).toThrow("阻塞");
+  expect(reportFailures(api,id)[0].raw).toBe(JSON.stringify(draft));
+  expect(reportFailures(api,id)[0].error).toContain(item.id);
+  api.run("unblock",{id,text:"字段已确认"},w);
+  expect(()=>send("other")).toThrow("本单附件");
+  const result=send(item.id);
+  expect(result.phase).toBe("review");
+  expect(result.delivery).toMatchObject({...draft,version:"V1"});
+  expect(result.pending).toEqual([]);
+  expect(reportFailures(api,id)).toHaveLength(2);
+});
 
 test("M3 local report after exit, feedback invalidation and exact version acceptance",()=>{
   const {root,api,create}=fixture(),id=create();

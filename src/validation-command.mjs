@@ -133,8 +133,10 @@ export async function runValidationCommand(api,p,actor,signal) {
         log(id,"command-not-started",{action,name});
         return;
       }
-      db.query("UPDATE actions SET state='check' WHERE action=? AND state='running'").run(action);
-      if(owner(id)?.token===actor.token) {
+      // Another guard may already have fenced this command and preserved
+      // newer feedback. Do not interrupt the ticket twice.
+      const changed=db.query("UPDATE actions SET state='check' WHERE action=? AND state='running'").run(action);
+      if(changed.changes && owner(id)?.token===actor.token) {
         interrupt(db,ticket,"验证命令结果需核对："+error.message);
         save(ticket,"uncertain",{action,command:name});
       }

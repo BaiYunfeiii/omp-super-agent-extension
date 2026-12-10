@@ -321,6 +321,14 @@ code { overflow-wrap: anywhere; }
 }
 .detail-section h3 { font-size: 1.12rem; font-weight: 740; }
 .detail-section.question { background: #fffaf2; border-color: #ead8b9; }
+.report-failures, .report-archive, .report-draft { min-width: 0; overflow-wrap: anywhere; }
+.report-error, .report-draft p { white-space: pre-wrap; color: var(--amber); }
+.report-archive summary, .report-draft summary { cursor: pointer; font-weight: 620; }
+.report-draft { padding: 10px 0; border-top: 1px solid #e4ded4; }
+.report-draft time { color: var(--muted); font-size: .86rem; font-weight: 400; }
+.report-draft p { margin: 8px 0; }
+.report-draft textarea { width: 100%; min-width: 0; font: .9rem/1.55 Consolas, monospace; }
+.report-draft .inline-actions { margin-top: 6px; }
 .detail-section.question > .button, .permission-details > .button { justify-self: start; }
 .delivery-checks { display: flex; align-items: start; gap: 8px; color: var(--teal); }
 .delivery-checks svg { margin-top: 2px; flex: 0 0 auto; }

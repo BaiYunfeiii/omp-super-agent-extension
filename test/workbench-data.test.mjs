@@ -3,6 +3,7 @@ import {appendFileSync,mkdirSync,mkdtempSync,realpathSync,rmSync,writeFileSync} 
 import {tmpdir} from "node:os";
 import {basename,dirname,join} from "node:path";
 import {openStore} from "../src/store.mjs";
+import {submitWorkerReport} from "../src/report-guard.mjs";
 import {applySettings,boardData,settingsData,ticketData,workbenchAction} from "../src/workbench-data.mjs";
 
 function withStore(check) {
@@ -29,6 +30,23 @@ function withStore(check) {
   }
 }
 const message=(role,text,extra={})=>JSON.stringify({type:"message",message:{role,content:[{type:"text",text}],...extra}})+"\n";
+
+test("only the matching ticket detail exposes rejected drafts, newest first, without the private batch key",()=>{
+  withStore(({store,create,launch})=>{
+    const id=create("failed report"),other=create("unrelated");
+    const worker=launch(id),raw='{"summary":"PRIVATE_DRAFT","checks":[]}';
+    expect(()=>submitWorkerReport(store,id,worker,raw,"turn")).toThrow();
+    expect(()=>submitWorkerReport(store,id,worker,"{bad","turn")).toThrow();
+    const detail=ticketData(store,id);
+    expect(detail.reportFailures.map(f=>f.raw)).toEqual(["{bad",raw]);
+    expect(detail.reportFailures[1].error).toContain("checks");
+    expect(JSON.stringify(detail)).not.toContain(worker.token);
+    expect(ticketData(store,other).reportFailures).toEqual([]);
+    expect(JSON.stringify(boardData(store))).not.toContain("PRIVATE_DRAFT");
+    expect(()=>submitWorkerReport(store,id,worker,"next","another-turn")).toThrow();
+    expect(ticketData(store,id).reportFailures.map(f=>f.raw)).toEqual(["next"]);
+  });
+});
 
 test("board projects the five lanes without process or authority records",()=>{
   withStore(({store,create,launch,root})=>{

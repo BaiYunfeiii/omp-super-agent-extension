@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import {initReportGuard} from "./report-guard.mjs";
 import {initRouters} from "./routers.mjs";
 import {assign,initQueue} from "./router-queue.mjs";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
@@ -67,6 +68,7 @@ export function openStore(home=dataHome()) {
     CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY,id TEXT,time TEXT,action TEXT,detail TEXT);
     CREATE INDEX IF NOT EXISTS by_ticket ON history(id,seq);`);
   initWorkflow(db);
+  initReportGuard(db);
   initPolicy(db);
   initListener(db);
   initQueue(db);
@@ -367,7 +369,7 @@ export function openStore(home=dataHome()) {
       if(op==="retireAutomatic") {
         const assignment=t.assignments.at(-1);
         if(!assignment?.autoAction || assignment.id!==o.token ||
-          pending(db,t.id).some(job=>["queued","running"].includes(job.state))) return false;
+          pending(db,t.id).some(job=>job.state==="running" || (job.state==="queued" && t.phase!=="check"))) return false;
         return db.query("UPDATE worker_runtime SET request='retire' WHERE token=? AND busy=0 AND request IS NULL")
           .run(o.token).changes===1;
       }

@@ -4,6 +4,7 @@ import {directory,identity,requireThat as must,text} from "./common.mjs";
 import {defaultAccess} from "./access.mjs";
 import {phaseLabel} from "./commands.mjs";
 import {userName} from "./preferences.mjs";
+import {reportFailures} from "./report-guard.mjs";
 
 const pageSize=40;
 const messageScanLimit=2*1024*1024;
@@ -11,7 +12,7 @@ const maxMessageLine=512*1024;
 const historyActions=[
   "create","run","reserve","bind","progress","ask","answer","propose","pause","resume","feedback",
   "clue","block","unblock","restrict","reopen","stop","report","accept","command","launch-failed",
-  "interrupted","uncertain","reconcile","access-adopted","access-tightened","attachment-add","attachment-remove",
+  "interrupted","uncertain","reconcile","report-stopped","access-adopted","access-tightened","attachment-add","attachment-remove",
 ];
 const actions={
   answer:{fields:["question","text"]},feedback:{fields:["text"]},run:{fields:[]},pause:{fields:["text"]},
@@ -117,7 +118,7 @@ function historyPage(store,id,before) {
       case "report":content=[publicText(d.summary),publicText(d.checks)].filter(Boolean).join("\n\n");break;
       case "pause":content=d.hold?.reason;break;
       case "answer":case "ask":case "clue":case "feedback":case "progress":content=d.text;break;
-      case "block":case "launch-failed":content=d.reason;break;
+      case "block":case "launch-failed":case "report-stopped":content=d.reason;break;
       default:break;
     }
     const item={seq:row.seq,time:row.time,action:row.action};
@@ -210,7 +211,7 @@ export function workerMessages(t,before) {
 export function ticketData(store,id,{historyBefore,messagesBefore}={}) {
   id=ticketId(id);
   const t=store.run("show",{id});
-  return {ticket:detail(t),...historyPage(store,id,cursor(historyBefore)),
+  return {ticket:detail(t),reportFailures:reportFailures(store,id),...historyPage(store,id,cursor(historyBefore)),
     ...workerMessages(t,cursor(messagesBefore))};
 }
 
