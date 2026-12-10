@@ -1,5 +1,6 @@
 import React, { lazy, Suspense, useState } from "react";
 import { api, pathId, useResource } from "./api.js";
+import {workerTerminal} from "./worker-terminal.js";
 import { DateLabel, Dialog, Icon, Notice, SafeMarkdown } from "./ui.jsx";
 
 const TicketTerminal=lazy(()=>import("./ticket-terminal.jsx"));
@@ -136,6 +137,10 @@ export function TicketDetail({id,onClose,onBoardChange,onProjectSettings,onWorke
   const basePath="/api/tickets/"+pathId(id);
   const resource=useResource(basePath,{interval:1800});
   const ticket=resource.data?.ticket;
+  // A running older Gateway can serve the new UI before it is restarted.
+  const legacy=useResource(ticket?.presence==="online" && ticket.mode===undefined
+    ? "/api/sessions/"+pathId(id) : null,{interval:1800});
+  const access=workerTerminal({...ticket,mode:ticket?.mode ?? legacy.data?.mode});
   const [tab,setTab]=useState("history");
   const [terminal,setTerminal]=useState(false);
   const [more,setMore]=useState({});
@@ -203,14 +208,15 @@ export function TicketDetail({id,onClose,onBoardChange,onProjectSettings,onWorke
         <span>{ticket.project} / {ticket.id} <span className={"badge "+(ticket.column==="attention"?"amber":"neutral")}>{ticket.label}</span></span>
         <div className="terminal-actions">
           <button type="button" className="button" onClick={onWorker}>管理 Worker</button>
-          {!terminal && <button type="button" className="button" disabled={!ticket.hasSession}
-            title={ticket.hasSession?"连接本单的 OMP 终端":"等待 Worker 建立会话"}
+          {!terminal && <button type="button" className="button" disabled={!access.canOpen}
+            title={access.hint}
             onClick={()=>setTerminal(true)}><Icon name="terminal" size={17}/>打开网页终端</button>}
-          <button type="button" className="button" onClick={()=>mutate({action:"open"})} disabled={busy || !ticket.hasSession}>
+          <button type="button" className="button" onClick={()=>mutate({action:"open"})} disabled={busy || !access.canOpen}>
             打开原生 OMP
           </button>
         </div>
       </div>
+      {!terminal && <p className="ticket-reason">{access.hint}</p>}
       {terminal && <Suspense fallback={<p role="status">正在加载终端…</p>}>
         <TicketTerminal path={basePath+"/terminal"} onClose={()=>setTerminal(false)}/>
       </Suspense>}

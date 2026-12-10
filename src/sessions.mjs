@@ -2,7 +2,7 @@ import {createHash} from "node:crypto";
 import {requireThat as must,text} from "./common.mjs";
 import {createRouter,routers,routerAction,routerMessagePage} from "./routers.mjs";
 import {sessionLease} from "./session-lease.mjs";
-import {ensureTerminal,hasTerminal} from "./terminal-client.mjs";
+import {ensureTerminal} from "./terminal-client.mjs";
 import {workerMessages} from "./workbench-data.mjs";
 import {mainRouterId,makeMain} from "./main-router.mjs";
 
@@ -14,7 +14,7 @@ function fields(input,allowed) {
 function worker(store,t,routerId) {
   const owner=store.owner(t.id);
   const runtime=owner && store.db.query("SELECT * FROM worker_runtime WHERE token=?").get(owner.token);
-  const mode=!owner ? null : hasTerminal(store,t.id) ? "pty" : t.assignments.at(-1)?.background ? "rpc" : "native";
+  const {mode,hosted,background}=t;
   const runs=t.assignments.map(a=>{
     const current=owner?.token===a.id;
     return {runId:runId(a.id),pid:current?owner.pid:a.pid??null,sid:a.session?.id??a.candidate?.id??null,
@@ -22,7 +22,7 @@ function worker(store,t,routerId) {
       status:current?t.presence:a.status??"historical",model:current?runtime?.model:a.model};
   }).reverse();
   return {
-    id:t.id,role:"worker",name:t.goal,project:t.project,phase:t.phase,presence:t.presence,mode,
+    id:t.id,role:"worker",name:t.goal,project:t.project,phase:t.phase,presence:t.presence,mode,hosted,background,
     pid:owner?.pid??null,launcher:owner?.launcher??null,sid:t.session?.id??null,runId:runId(owner?.token),
     seen:owner?.seen??null,updated:t.updated,tickets:[t.id],runs,routerId:routerId??null,
     reason:t.presence==="unknown"?t.hint:t.reason??null,dir:t.dir,pending:t.pending.length,rev:t.rev,

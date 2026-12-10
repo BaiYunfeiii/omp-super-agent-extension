@@ -1,4 +1,4 @@
-// Real osa web, detached dispatcher, RPC OMP, SQLite and a loopback model.
+// Real osa web, detached dispatcher, hosted OMP, SQLite and a loopback model.
 import assert from "node:assert/strict";
 import {createHash,randomBytes} from "node:crypto";
 import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
@@ -21,7 +21,8 @@ const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const {messages,tools}=await req.json(),last=messages.at(-1),content=JSON.stringify(last.content);
   assert.ok(!JSON.stringify(messages).includes(token));
   let delta={content:"Recorded"},finish="stop";
-  if(tools?.some(tool=>tool.function?.name==="osa_route") && last.role==="user") {
+  if(content.includes("<composer-prediction>")) delta={content:""};
+  else if(tools?.some(tool=>tool.function?.name==="osa_route") && last.role==="user") {
     routes++;
     assert.equal(messages.filter(m=>m.role==="user").length,1);
     const args=content.includes("CONSULT_FIXTURE")
@@ -148,7 +149,23 @@ try {
   assert.ok(router.tickets.includes(id));
   await until(()=>requests===1 && ticket().presence==="online","first OMP claim");
   const {owner,session}=ticket();
+  const live=await manage(id);
+  assert.equal(live.mode,"pty");
+  assert.equal(live.hosted,true);
+  assert.equal(live.background,true);
+  assert.equal(live.pid,owner.pid);
+  const socket=new WebSocket(origin.replace(/^http:/,"ws:")+"/api/tickets/"+id+"/terminal",{
+    headers:{Origin:origin,Cookie:cookie},
+  });
+  let snapshot;
+  socket.onmessage=event=>{snapshot??=JSON.parse(event.data);};
+  await until(()=>snapshot || socket.readyState===WebSocket.CLOSED,"attach while HTTP work is running");
+  assert.equal(snapshot?.type,"snapshot",snapshot?.message);
+  assert.equal(snapshot.writer,true);
+  assert.equal(snapshot.pid,owner.launcher);
+  assert.equal(ticket().owner.pid,owner.pid);
   gateway.kill("SIGKILL");await gateway.exited;
+  await until(()=>socket.readyState===WebSocket.CLOSED,"Gateway death disconnects the terminal");
   process.kill(owner.pid,0);
   allowAsk=true;
   await until(()=>ticket().question && ticket().presence==="offline","question while Gateway is down");
@@ -172,10 +189,10 @@ try {
   assert.equal(ticket().pending.length,0);
   assert.equal(requests,2);
   assert.equal(routes,2);
-  console.log("PASS HTTP explicit request, RPC progress after Gateway SIGKILL, deduplicated answer and same-session delivery");
+  console.log("PASS HTTP explicit request, PTY progress after Gateway SIGKILL, deduplicated answer and same-session delivery");
   const previous=await manage(id);
   assert.equal(previous.runs.length,2);
-  assert.equal(previous.runs[0].mode,"rpc");
+  assert.ok(previous.runs.every(run=>run.mode==="pty"));
   await manage(id,{action:"start",rev:previous.rev,runId:null});
   await until(()=>store.db.query("SELECT token FROM worker_runtime WHERE token=?").get(store.owner(id)?.token??""),"Worker control ready");
   const current=await manage(id);
@@ -230,6 +247,7 @@ try {
   assert.equal((await viaExample(cliAnswer)).status,"answered");
   assert.ok((await viaExample(cliAnswer)).duplicate);
   await until(()=>cliTicket().delivery && cliTicket().presence==="offline","CLI answer wakes original Worker");
+  assert.ok(cliTicket().assignments.every(a=>a.mode==="pty" && a.background));
   assert.equal(routes,3);
   assert.equal(requests,4);
   console.log("PASS example CLI without Gateway, dedicated source Router, same receipt and direct answer wake");

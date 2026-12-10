@@ -1,6 +1,7 @@
 import {bindRouter,pulseRouter,routerOperation} from "./src/routers.mjs";
 import {claimRequest,completeRequest,failRequest,recoverQueue,retireIdle} from "./src/router-queue.mjs";
 import {openStore} from "./src/store.mjs";
+import {requestIdleExit} from "./src/worker-idle.mjs";
 import {parse,format,help,panelLines} from "./src/commands.mjs";
 import {directory,requireThat as must,text as requiredText} from "./src/common.mjs";
 import {createFeedbackAlerts} from "./src/alerts.mjs";
@@ -69,6 +70,8 @@ export default function superAgent(pi) {
   const routeActor={kind:"local",actor:"router",source:"model"};
   let router=process.env.OSA_ROLE==="router", store, timer, bound, last="", dispatching=false, candidate=false;
   let delegation;
+  let idleSince=0,checkingIdle=false;
+  const automatic=worker && process.env.OSA_HOSTED==="1" && process.env.OSA_BACKGROUND==="1";
   const seen=new Map();
   let feedbackAlerts=createFeedbackAlerts();
   const state=()=>store ??= openStore();
@@ -160,9 +163,23 @@ export default function superAgent(pi) {
         busy:!ctx.isIdle(),model:[ctx.model?.provider,ctx.model?.id].filter(Boolean).join("/"),
       })] : route(ctx,"list");
       if(worker && rows[0].exitRequested && ctx.isIdle()) {
-        // RPC shutdown is acknowledged by the launcher closing its input pipe.
-        if(process.env.OSA_BACKGROUND!=="1") ctx.shutdown();
+        if(!closing) {closing=true;ctx.shutdown();}
         return;
+      }
+      if(automatic) {
+        const idle=()=>!closing && !dispatching && ctx.isIdle() && !ctx.hasPendingMessages();
+        if(!idle() || rows[0].pending.some(job=>["queued","running"].includes(job.state))) idleSince=0;
+        else if(!idleSince) idleSince=Date.now();
+        else if(poll && !checkingIdle && Date.now()-idleSince>=2000) {
+          checkingIdle=true;
+          requestIdleExit(state(),ticket,actor(ctx),()=>{
+            if(!idle() || !own(ctx,"retireAutomatic")) return false;
+            closing=true;
+            ctx.shutdown();
+            return true;
+          }).catch(()=>{ /* A failed check must leave the live Worker available. */ })
+            .finally(()=>{checkingIdle=false;});
+        }
       }
       for(const t of rows) {
         const old=seen.get(t.id),mode=t.effective.notify;

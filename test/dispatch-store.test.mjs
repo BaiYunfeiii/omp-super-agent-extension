@@ -148,3 +148,113 @@ test("a delegated notice key can be claimed from only one store connection",()=>
     } finally {other.close();}
   });
 });
+
+function automatic(store,id) {
+  return {kind:"launcher",pid:process.pid,background:true,expected:null,lease:"free",
+    terminal:{pipe:"test",secret:"test",sid:null},autoAction:store.run("show",{id}).pending[0].action};
+}
+
+test("retained PTY keeps its directory, releases idle capacity and must reacquire it at claim",()=>withStore(store=>{
+  const ids=["project","other","third"].map((project,i)=>{
+    if(i) {
+      const root=join(dirname(store.home),project);
+      mkdirSync(root);
+      store.run("project",{name:project,root});
+    }
+    return store.run("delegate",{...request,project,requestId:project,goals:[project]},router).ids[0];
+  });
+  const [id,b,c]=ids;
+  const other=openStore(store.home);
+  try {
+    const {token,ticket}=store.run("reserve",{id},automatic(store,id));
+    const worker={kind:"worker",pid:process.pid,launcher:process.pid,token,sid:"session",cwd:ticket.dir,
+      file:join(store.home,"test.jsonl")};
+    store.run("bind",{id},{...worker,kind:"launch-child"});
+    store.run("pulse",{id,busy:false},worker);
+    const second=other.run("reserve",{id:b},automatic(other,b));
+    const third=()=>other.run("reserve",{id:c},automatic(other,c));
+    expect(third).toThrow("已有两个后台 Worker");
+    expect(store.run("claim",{id},worker)).toBeTruthy();
+    expect(third).toThrow("已有两个后台 Worker");
+    store.run("pulse",{id,busy:true},worker);
+    const question=store.run("ask",{id,text:"Choose"},worker).question.id;
+    expect(third).toThrow("已有两个后台 Worker");
+    store.run("pulse",{id,busy:false},worker);
+    expect(other.run("dispatch.occupied").find(t=>t.id===id)).toMatchObject({hosted:true,backgroundSlot:false});
+    const same=other.run("create",{project:"project",goal:"same directory"}).id;
+    expect(()=>other.run("reserve",{id:same},{kind:"launcher",pid:process.pid})).toThrow("重叠");
+    other.db.query("UPDATE owners SET seen='2000-01-01T00:00:00Z' WHERE id=?").run(id);
+    expect(third).toThrow("已有两个后台 Worker");
+    store.run("pulse",{id,busy:false},worker);
+    third();
+    store.run("answer",{id,question,text:"Proceed"});
+    expect(store.run("claim",{id},worker)).toBeNull();
+    other.run("exit",{id:b,clean:true},{...automatic(other,b),token:second.token});
+    expect(store.run("claim",{id},worker)).toBeTruthy();
+    expect(other.run("dispatch.occupied").find(t=>t.id===id).backgroundSlot).toBe(true);
+  } finally {other.close();}
+}));
+
+test("automatic retirement rechecks queue and busy state, then fences a late action for the next launch",()=>withStore(store=>{
+  const [id]=store.run("delegate",request,router).ids;
+  const actor=automatic(store,id);
+  const {token,ticket}=store.run("reserve",{id},actor);
+  const worker={kind:"worker",pid:process.pid,launcher:process.pid,token,sid:"session",cwd:ticket.dir,
+    file:join(store.home,"test.jsonl")};
+  store.run("bind",{id},{...worker,kind:"launch-child"});
+  const pulse=busy=>store.run("pulse",{id,busy},worker);
+  const retire=()=>store.run("retireAutomatic",{id},worker);
+  pulse(false);
+  expect(retire()).toBe(false);
+  store.run("claim",{id},worker);
+  expect(retire()).toBe(false);
+  const question=store.run("ask",{id,text:"Choose"},worker).question.id;
+  pulse(true);
+  expect(retire()).toBe(false);
+  pulse(false);
+  expect(retire()).toBe(true);
+  store.run("answer",{id,question,text:"Proceed"});
+  expect(store.run("claim",{id},worker)).toBeNull();
+  const exited=store.run("exit",{id,clean:true},{...actor,token});
+  expect(exited.presence).toBe("offline");
+  expect(exited.pending[0].state).toBe("queued");
+  expect(exited.pending[0].action).not.toBe(actor.autoAction);
+}));
+
+test("automatic Listener exit retains its launch notice without granting future automatic starts",()=>withStore(store=>{
+  store.run("listener.register",{source:"test",project:"project",spaces:["room"],actors:["me"],routerId:"direct"});
+  const proposal={scope:"project",project:"project",patch:{wake:"explicit"}};
+  const preview=store.run("policy.preview",proposal);
+  store.run("policy.apply",{...proposal,expectedVersion:preview.version,expectedImpact:preview.impact});
+  const {id,receiptId}=store.run("listener.ingest",{version:1,source:"test",space:"room",thread:"topic",
+    eventId:"one",actor:{kind:"person",id:"me"},kind:"request",text:"Investigate"});
+  store.db.query("UPDATE actions SET detail=json_set(detail,'$.listenerWake',?) WHERE id=?").run(receiptId,id);
+  const actor=automatic(store,id);
+  const {token}=store.run("reserve",{id},actor);
+  store.run("exit",{id,clean:true},{...actor,token});
+  expect(store.run("dispatch.jobs")[0]).toMatchObject({id,phase:"paused",dispatchRunnable:false});
+  expect(store.run("dispatch.notice",{id,key:"launch:"+actor.autoAction})).toBe(true);
+  store.run("run",{id});
+  expect(store.run("dispatch.jobs")[0].dispatchRunnable).toBe(false);
+  expect(()=>store.run("reserve",{id},automatic(store,id))).toThrow("无可执行");
+}));
+
+test("unclaimed auto exit parks exactly its original action, even without a dispatcher",()=>withStore(store=>{
+  const [id,next]=store.run("delegate",request,router).ids;
+  const actor=automatic(store,id);
+  expect(()=>store.run("reserve",{id},{...actor,autoAction:"wrong"})).toThrow();
+  const {token}=store.run("reserve",{id},actor);
+  const result=store.run("exit",{id,clean:true},{...actor,token});
+  expect(result.phase).toBe("paused");
+  expect(result.launchFailure.action).toBe(actor.autoAction);
+  expect(result.pending).toHaveLength(0);
+
+  const previous=automatic(store,next);
+  const second=store.run("reserve",{id:next},previous);
+  const hold=store.run("pause",{id:next}).hold.id;
+  const queued=store.run("resume",{id:next,hold}).pending[0];
+  expect(queued.action).not.toBe(previous.autoAction);
+  const exited=store.run("exit",{id:next,clean:true},{...previous,token:second.token});
+  expect(exited.phase).toBe("working");
+  expect(exited.pending[0].action).toBe(queued.action);
+}));

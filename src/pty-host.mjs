@@ -18,6 +18,7 @@ const snapshot=new SerializeAddon();
 screen.loadAddon(snapshot);
 const clients=new Set(), sockets=new Set();
 let worker, writer=null, ended=false, backlog=0;
+let retiring=null,lastDetach=0;
 
 // xterm parses asynchronously. Serialize snapshots, resize and broadcast with
 // parser completion so a joining client never misses or repeats a chunk.
@@ -60,16 +61,26 @@ const seen=new Set();
 function proof(role,nonce) {
   return createHmac("sha256",secret).update(role+":"+nonce).digest("hex");
 }
-function authenticate({nonce,proof:value}) {
+function authenticate({nonce,proof:value},role="client") {
   if(typeof nonce!=="string" || !/^[a-f0-9]{64}$/.test(nonce) || seen.has(nonce) ||
      typeof value!=="string" || !/^[a-f0-9]{64}$/.test(value) ||
-     !timingSafeEqual(Buffer.from(value),Buffer.from(proof("client",nonce)))) return false;
+     !timingSafeEqual(Buffer.from(value),Buffer.from(proof(role,nonce)))) return false;
   seen.add(nonce);
   return true;
 }
 function receive(socket,msg) {
   if(ended || socket.destroyed) return;
   if(!clients.has(socket)) {
+    // Only the PTY host knows whether an authenticated viewer is attached.
+    // Serialize admission and retirement here, across all Gateways and CLIs.
+    if(msg?.type==="retire" && process.env.OSA_AUTO_ACTION) {
+      if(retiring || clients.size || Date.now()-lastDetach<2000 || !authenticate(msg,"retire"))
+        return socket.destroy();
+      retiring=socket;
+      socket.setTimeout(0);
+      return send(socket,{type:"idle",proof:proof("idle",msg.nonce)});
+    }
+    if(retiring) return socket.destroy();
     if(msg?.type!=="hello" || !authenticate(msg)) return socket.destroy();
     socket.setTimeout(0);
     clients.add(socket);
@@ -99,7 +110,8 @@ const server=createServer(socket=>{
   socket.on("error",()=>socket.destroy());
   socket.on("close",()=>{
     sockets.delete(socket);
-    clients.delete(socket);
+    if(retiring===socket) retiring=null;
+    if(clients.delete(socket) && !clients.size) lastDetach=Date.now();
     if(writer===socket) control(null);
   });
   let buffer="",queued=0;

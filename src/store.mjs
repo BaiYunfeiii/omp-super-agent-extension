@@ -107,6 +107,9 @@ export function openStore(home=dataHome()) {
   function view(t) {
     const o=owner(t.id);
     const presence=ownerPresence(o);
+    const hosted=!!o && !!db.query("SELECT 1 FROM terminals WHERE id=? AND token=?").get(t.id,o.token);
+    const background=!!o && !!t.assignments.at(-1)?.background;
+    const mode=!o?null:hosted?"pty":background?"rpc":"native";
     const hint=presence==="unknown" ? "占用不明，核对终端和残留写者后再接管" :
       presence==="stopping" ? "停止中，请退出原终端并核对写者" :
       o ? "回到原 Worker 终端" : ["stopped","accepted"].includes(t.phase) ? "请查看历史，继续需明确 reopen" :
@@ -116,7 +119,7 @@ export function openStore(home=dataHome()) {
     const jobs=pending(db,t.id);
     return {...hydrate(t),effective:policy,access:access(t,policy),attachments:attachmentList(t),
       listenerWake:policy.wake==="explicit" && jobs.some(row=>row.state==="queued" && !!row.detail.listenerWake),
-      pending:jobs,presence,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
+      pending:jobs,presence,hosted,background,mode,historyFilePresent:!!t.session?.file && existsSync(t.session.file),
       owner:o ? {pid:o.pid,launcher:o.launcher,state:o.state,seen:o.seen}:null,hint};
   }
   function narrowProjectAccess(project,permissions) {
@@ -240,6 +243,29 @@ export function openStore(home=dataHome()) {
       (t.delegation || (job.detail.listenerWake && effective(t).wake==="explicit")) &&
       (!t.block || job.detail.reason==="clue") ? job : null;
   }
+  // A hosted automatic Worker can remain attached after delivery. Its directory
+  // stays reserved, but the next queued action must acquire capacity again.
+  function usesSlot(t,o) {
+    const last=t.assignments.at(-1);
+    const presence=ownerPresence(o);
+    if(presence==="unknown") return true;
+    if(!last?.background) return false;
+    if(presence!=="online" || last.mode!=="pty") return true;
+    const runtime=db.query("SELECT busy FROM worker_runtime WHERE token=?").get(o.token);
+    if(!runtime || runtime.busy) return true;
+    return pending(db,t.id).some(job=>job.state==="running" ||
+      (job.state==="queued" && job.action===last.autoAction));
+  }
+  function hasCapacity(except) {
+    let used=0;
+    for(const o of db.query("SELECT * FROM owners").all())
+      if(o.id!==except && usesSlot(get(o.id),o) && ++used>=2) return false;
+    return true;
+  }
+  function requireLaunch(t,a) {
+    const action=queuedLaunch(t)?.action;
+    must(action && (!a.autoAction || a.autoAction===action),"工单已无可执行的后台派工");
+  }
   function failLaunch(t,p) {
     const action=text(p.action,"待派工动作",128);
     const reason=text(p.reason,"启动失败原因",1600);
@@ -268,12 +294,18 @@ export function openStore(home=dataHome()) {
       must(human && !a.binding && a.source!=="model","仅本机派工进程可查询队列、登记提醒和记录启动失败");
       if(op==="dispatch.jobs")
         return db.query(`SELECT data FROM tickets WHERE json_type(data,'$.delegation')='object'
+          OR json_extract(data,'$.assignments[#-1].autoAction') IS NOT NULL
           OR id IN (SELECT id FROM actions WHERE state='queued' AND json_extract(detail,'$.listenerWake') IS NOT NULL)
-          ORDER BY rowid`).all().map(row=>view(JSON.parse(row.data))).filter(t=>t.delegation || t.listenerWake);
+          ORDER BY rowid`).all().map(row=>view(JSON.parse(row.data)))
+          .filter(t=>t.delegation || t.listenerWake || t.assignments.at(-1)?.autoAction)
+          .map(t=>({...t,dispatchRunnable:!!queuedLaunch(t)}));
       if(op==="dispatch.occupied")
-        return db.query("SELECT data FROM tickets JOIN owners USING(id)").all().map(row=>view(JSON.parse(row.data)));
+        return db.query("SELECT * FROM owners").all().map(o=>{
+          const t=get(o.id);
+          return {...view(t),backgroundSlot:usesSlot(t,o)};
+        });
       const t=get(p.id);
-      must(t.delegation || queuedLaunch(t),"只能处理已委托或允许唤醒的工单");
+      must(t.delegation || queuedLaunch(t) || t.assignments.at(-1)?.autoAction,"只能处理已委托或允许唤醒的工单");
       if(op==="dispatch.fail") return failLaunch(t,p);
       return db.query("INSERT OR IGNORE INTO dispatch_notices VALUES (?,?)")
         .run(t.id,text(p.key,"提醒键",256)).changes===1;
@@ -332,6 +364,13 @@ export function openStore(home=dataHome()) {
     }
     if(a.kind==="worker") {
       verify(t,a);
+      if(op==="retireAutomatic") {
+        const assignment=t.assignments.at(-1);
+        if(!assignment?.autoAction || assignment.id!==o.token ||
+          pending(db,t.id).some(job=>["queued","running"].includes(job.state))) return false;
+        return db.query("UPDATE worker_runtime SET request='retire' WHERE token=? AND busy=0 AND request IS NULL")
+          .run(o.token).changes===1;
+      }
       if(op==="emptyAtShutdown") {
         must(!t.handoff && t.assignments.at(-1)?.id===o.token,"会话已变化");
         t.assignments.at(-1).emptyAtShutdown=true;
@@ -339,6 +378,7 @@ export function openStore(home=dataHome()) {
         return;
       }
       if(op==="claim" && db.query("SELECT request FROM worker_runtime WHERE token=?").get(o.token)?.request) return null;
+      if(op==="claim" && t.assignments.at(-1)?.background && !hasCapacity(t.id)) return null;
       must(["show","history","pulse","ask","block","unblock","claim","progress","report","turnEnd"].includes(op),"Worker 无权执行");
     }
     if(op==="access.adopt") {
@@ -368,10 +408,8 @@ export function openStore(home=dataHome()) {
       must(!o,"已有占用，请查看原终端或核对失联原因");
       must(t.phase!=="stopped","工单已停止");
       if(a.background===true) {
-        must(queuedLaunch(t),"工单已无可执行的后台派工");
-        const {count}=db.query(`SELECT COUNT(*) AS count FROM owners JOIN tickets USING (id)
-          WHERE json_extract(tickets.data,'$.assignments[#-1].background')=1`).get();
-        must(count<2,"已有两个后台 Worker，等待可用并发位置");
+        requireLaunch(t,a);
+        must(hasCapacity(),"已有两个后台 Worker，等待可用并发位置");
       }
       checkDir(t);
       if(t.session) {
@@ -391,8 +429,8 @@ export function openStore(home=dataHome()) {
           must((t.assignments.at(-1)?.id ?? "")===a.terminal.previous,"运行实例已变化，请刷新");
         db.query("INSERT INTO terminals VALUES (?,?,?,?)").run(t.id,token,a.terminal.pipe,a.terminal.secret);
       }
-      t.assignments.push({id:token,at:now(),dir:t.dir,mode:a.background?"rpc":a.terminal?"pty":"native",
-        ...(a.background===true?{background:true}:{})});
+      t.assignments.push({id:token,at:now(),dir:t.dir,mode:a.terminal?"pty":a.background?"rpc":"native",
+        ...(a.background===true?{background:true}:{}),...(a.autoAction?{autoAction:a.autoAction}:{})});
       if(t.handoff) t.handoff.rev=t.rev+1;
       save(t,"reserve",{token});
       return {ticket:t,token};
@@ -435,6 +473,8 @@ export function openStore(home=dataHome()) {
       Object.assign(t.assignments.at(-1),{ended:now(),status:"exited",model:runtime?.model});
       db.query("DELETE FROM owners WHERE id=? AND token=?").run(t.id,a.token);
       const result=view(save(t,"exit"));
+      if(assignment.autoAction && queuedLaunch(t)?.action===assignment.autoAction)
+        return failLaunch(t,{action:assignment.autoAction,reason:"Worker 退出前未领取已排队的工作"});
       if(runtime?.request==="restart" && !["stopped","check"].includes(t.phase)) result.restartRequested=true;
       return result;
     }
@@ -509,7 +549,7 @@ export function openStore(home=dataHome()) {
     if(op==="reserve" && a.kind==="launcher") {
       const initial=get(p.id);
       must(initial.phase!=="stopped","工单已停止");
-      if(a.background===true) must(queuedLaunch(initial),"工单已无可执行的后台派工");
+      if(a.background===true) requireLaunch(initial,a);
       // Auto-accepted research can still be discussed in its existing session.
       const viewAccepted=initial.phase==="accepted" && initial.delegation && initial.session &&
         initial.workspace && !a.background;

@@ -51,6 +51,7 @@ let browser, app, tty, ttyExit, ttyEnded=false, terminal="", allowResult=false, 
 let requested=0, submission;
 let waitingOnGateway=false, finishOffline=false;
 let routerWaiting=false,routerContinue=false;
+const automatic={goal:"AUTO_PTY_ACCEPTANCE",turns:0,advance:false,complete:false};
 const compatibility="导出模块兼容性 PoC", discussion="同步脚本调研";
 const question="请选择同步策略";
 
@@ -75,6 +76,18 @@ const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req) {
   const {messages,tools=[]}=await req.json();
   const last=messages.at(-1);
   const content=JSON.stringify(last.content), names=tools.map(item=>item.function?.name);
+  if(names.includes("osa_work") && last.role==="user" && content.includes("AUTO_FOLLOWUP"))
+    return modelReply({content:JSON.stringify(messages).includes("AUTO_DELIVERY")?"AUTO_CONTEXT_OK":"MISSING"});
+  if(names.includes("osa_work") && last.role==="user" && content.includes("OSA_WORK ") && content.includes(automatic.goal)) {
+    automatic.turns++;
+    while(!automatic.advance) await Bun.sleep(75);
+    return tool("osa_work","progress","AUTO_OFFLINE_CHECKPOINT");
+  }
+  if(names.includes("osa_work") && last.role==="tool" && content.includes("AUTO_OFFLINE_CHECKPOINT") &&
+    !JSON.stringify(messages).includes("AUTO_DELIVERY")) {
+    while(!automatic.complete) await Bun.sleep(75);
+    return report("AUTO_DELIVERY");
+  }
   if(last.role==="tool" && names.includes("osa_work")) {
     if(content.includes("WEB_REFERENCE_OK")) return tool("osa_work","write",{
       path:"poc/check.mjs",content:'console.log("WEB_POC_OK");\n',
@@ -153,6 +166,166 @@ async function saveSetting(page,label) {
   assert.equal(result.ok(),true,await result.text());
 }
 
+async function loginURL(gateway) {
+  const reader=gateway.stdout.getReader();
+  let text="";
+  try {
+    while(!text.includes("\n")) {
+      const {done,value}=await reader.read();
+      assert.ok(!done,"isolated Gateway exited before login");
+      text+=Buffer.from(value).toString();
+    }
+  } finally {reader.releaseLock();}
+  return text.split("\n")[0].trim();
+}
+
+// ConPTY sometimes repaints just the changed status cells. Check the actual
+// editor seen by the browser, without submitting a message to the model.
+async function takeInput(local,screen) {
+  local.write("\x07");
+  const probe="z9Q";
+  const visible=screen.filter({hasText:probe});
+  for(let attempt=0;attempt<12;attempt++) {
+    local.write(probe);
+    if(await visible.waitFor({timeout:600}).then(()=>true,()=>false)) break;
+  }
+  assert.match(await screen.innerText(),/z9Q/,"CLI can edit the live terminal");
+  local.write("\x7f".repeat(36));
+  await visible.waitFor({state:"hidden"});
+}
+
+// Use a separate, brand new store so only our own dispatcher can win this claim.
+// Kill only the two child handles started here, never a PID read from a ticket.
+async function verifyAutomaticWorker(context,PtySession,observe) {
+  const home=join(root,"auto-state"),dir=join(root,"auto-project");
+  mkdirSync(dir);
+  const isolated=openStore(home),env={...process.env,OSA_HOME:home};
+  isolated.run("project",{name:"auto",root:dir});
+  const {ids:[id]}=isolated.run("delegate",{
+    project:"auto",requestId:"auto-fixture",request:automatic.goal,goals:[automatic.goal],
+  },{kind:"local",actor:"router",source:"model"});
+  const ticket=()=>isolated.run("show",{id});
+  const identity=()=>{
+    const t=ticket();
+    return {pid:t.owner?.pid,launcher:t.owner?.launcher,sid:t.session?.id,attempts:t.assignments.length};
+  };
+  const start=(...args)=>Bun.spawn([process.execPath,entry,...args],{
+    cwd:root,env,stdout:args[0]==="web"?"pipe":"ignore",stderr:"inherit",windowsHide:true,
+  });
+  const kill=async child=>{
+    if(!child) return;
+    if(child.exitCode===null && !child.signalCode) child.kill("SIGKILL");
+    await child.exited;
+  };
+  let gateway,page,local,localExit,output="";
+  const dispatcher=start("dispatch");
+  const terminal=()=>page.getByRole("region",{name:"OMP 网页终端"});
+  async function open() {
+    gateway=start("web","--no-open");
+    page=await context.newPage();
+    observe(page);
+    await page.goto(await loginURL(gateway));
+    await page.getByRole("region",{name:"执行中"}).getByText(automatic.goal,{exact:true}).click();
+    await click(page,"打开网页终端");
+    await terminal().getByText("可输入",{exact:true}).waitFor();
+    await terminal().locator(".xterm-rows").filter({hasText:automatic.goal}).waitFor();
+  }
+  async function send(line) {
+    await terminal().locator(".xterm-helper-textarea").focus();
+    await page.keyboard.type(line);
+    await page.keyboard.press("Enter");
+  }
+  try {
+    await until(()=>automatic.turns && ticket().pending.some(job=>job.state==="running"),"automatic Worker running");
+    const before=identity();
+    assert.ok(before.pid && before.sid && before.launcher && before.attempts===1);
+    assert.equal(ticket().assignments[0].mode,"pty");
+    assert.notEqual(before.launcher,dispatcher.pid);
+    await open();
+    assert.deepEqual(identity(),before);
+    local=new PtySession();
+    localExit=local.startArgv({application:process.execPath,cwd:root,env,cols:140,rows:42,
+      timeoutMs:60000,args:[entry,"worker",id]},(error,chunk)=>{output=(output+(error || chunk)).slice(-64000);});
+    await until(()=>output.includes("[OSA 只读") && stripVTControlCharacters(output).includes(automatic.goal),
+      "CLI observes live automatic Worker");
+    local.write("\x07");
+    await until(()=>output.split("[OSA 只读").length>=3,"CLI cannot steal writer");
+    local.write("DENIED_DRAFT");
+    await click(page,"释放输入权");
+    await terminal().getByText("只读",{exact:true}).waitFor();
+    // Exercise real keyboard input while the model is still blocked. Leave
+    // nothing queued for the next turn, and verify the earlier reader wrote nothing.
+    const draft="INFLIGHT_DRAFT";
+    const screen=terminal().locator(".xterm-rows");
+    await takeInput(local,screen);
+    local.write(draft);
+    await screen.filter({hasText:draft}).waitFor();
+    assert.doesNotMatch(await screen.innerText(),/DENIED_DRAFT/);
+    local.write("\x7f".repeat(draft.length));
+    await screen.filter({hasText:draft}).waitFor({state:"hidden"});
+    local.write("\x1d");
+    assert.equal((await localExit).exitCode,0);
+    local=null;
+    await click(page,"申请输入权");
+    await terminal().getByText("可输入",{exact:true}).waitFor();
+    assert.deepEqual(identity(),before);
+    assert.equal(dispatcher.exitCode,null,"fixture dispatcher must still be alive before fault injection");
+    await kill(gateway);gateway=null;
+    await kill(dispatcher);
+    await page.close();
+    automatic.advance=true;
+    await until(()=>ticket().checkpoint==="AUTO_OFFLINE_CHECKPOINT","offline Worker advances after both parents die");
+    assert.deepEqual(identity(),before);
+    // Queue directly without starting another dispatcher. Only the recovered
+    // observer can launch this independent ticket while Web is still down.
+    const other=join(root,"auto-other");
+    mkdirSync(other);
+    isolated.run("project",{name:"other",root:other});
+    const {ids:[next]}=isolated.run("delegate",{
+      project:"other",requestId:"observer-recovery",request:"MANAGED_RESULT",goals:["MANAGED_RESULT"],
+    },{kind:"local",actor:"router",source:"model"});
+    await until(()=>isolated.get(next).delivery?.summary==="MANAGED_DELIVERED","replacement dispatcher picks up next job");
+    assert.equal(isolated.get(next).assignments.length,1);
+    assert.equal(isolated.get(next).assignments[0].mode,"pty");
+    console.log("PASS replacement dispatcher handles a second ticket while Gateway remains down");
+    await open();
+    await terminal().locator(".xterm-rows").filter({hasText:"AUTO_OFFLINE_CHECKPOINT"}).waitFor();
+    assert.deepEqual(identity(),before);
+    await shot(page,"automatic-worker-reconnected");
+    automatic.complete=true;
+    await until(()=>ticket().delivery?.summary==="AUTO_DELIVERY" && !ticket().pending.length,"deliver while attached");
+    await until(()=>isolated.db.query("SELECT busy FROM worker_runtime JOIN owners USING(token) WHERE id=?").get(id)?.busy===0,
+      "attached automatic Worker stays available after the turn settles");
+    await terminal().locator(".xterm-rows").filter({hasText:"已记录"}).waitFor();
+    await send("AUTO_FOLLOWUP");
+    await terminal().locator(".xterm-rows").filter({hasText:"AUTO_CONTEXT_OK"}).waitFor();
+    assert.equal(automatic.turns,1);
+    assert.deepEqual(identity(),before);
+    await send("/quit");
+    await until(()=>ticket().presence==="offline","quit releases automatic Worker");
+    assert.equal(ticket().delivery.summary,"AUTO_DELIVERY");
+    console.log("PASS live automatic PTY, CLI input handoff, Gateway and dispatcher SIGKILL, offline progress, same screen and follow-up",before);
+  } catch(error) {
+    const t=ticket();
+    console.error("Automatic fixture",identity(),t.phase,t.presence,t.reason,t.pending.map(job=>job.state));
+    console.error("CLI tail",stripVTControlCharacters(output).slice(-500));
+    if(page && !page.isClosed()) console.error((await page.locator("body").innerText()).slice(-1600));
+    throw error;
+  } finally {
+    automatic.advance=automatic.complete=true;
+    if(local?.pid()) local.kill();
+    await localExit;
+    await page?.close();
+    await kill(gateway);
+    await kill(dispatcher);
+    if(ticket().presence==="online") {
+      isolated.run("stop",{id});
+      await until(()=>ticket().presence!=="stopping","isolated Worker cleanup",15000);
+    }
+    isolated.close();
+  }
+}
+
 // The browser and loopback model stay alive while only the actual Gateway is killed.
 async function verifyGateway(context,id,PtySession,observe) {
   let gateway, local, localExit, localOutput="";
@@ -169,18 +342,9 @@ async function verifyGateway(context,id,PtySession,observe) {
     gateway=Bun.spawn([process.execPath,entry,"web","--no-open"],{
       cwd:root,env:process.env,stdout:"pipe",stderr:"inherit",
     });
-    let output="";
-    const reader=gateway.stdout.getReader();
-    try {
-      while(!output.includes("\n")) {
-        const {done,value}=await reader.read();
-        assert.ok(!done,"Gateway exited before login");
-        output+=Buffer.from(value).toString();
-      }
-    } finally {reader.releaseLock();}
     const page=await context.newPage();
     observe(page);
-    await page.goto(output.split("\n")[0].trim());
+    await page.goto(await loginURL(gateway));
     await page.getByRole("region",{name:"已完成"}).getByText(compatibility,{exact:true}).click();
     await click(page,"打开网页终端");
     await page.getByText("可输入",{exact:true}).waitFor({timeout:45_000});
@@ -222,8 +386,7 @@ async function verifyGateway(context,id,PtySession,observe) {
     assert.match(localOutput,/只读/);
     await click(page,"释放输入权");
     await page.getByRole("region",{name:"OMP 网页终端"}).getByText("只读",{exact:true}).waitFor();
-    local.write("\x07");
-    await until(()=>localOutput.includes("可输入"),"CLI acquires input after browser release");
+    await takeInput(local,page.locator(".xterm-rows"));
     local.write("LOCAL_CONTROL\r");
     await screen(page,"LOCAL_INPUT_OK");
     local.write("\x1d");
@@ -267,9 +430,8 @@ async function verifyGateway(context,id,PtySession,observe) {
     await localExit;
     await stop();
     // A failed assertion must not leave this fixture's detached OMP holding its files.
-    const owner=ticket().owner;
-    if(owner?.pid) {
-      try {process.kill(owner.pid,"SIGKILL");} catch {}
+    if(ticket().presence==="online") {
+      store.run("stop",{id});
       await until(()=>!ticket().owner || ticket().presence==="unknown","fixture Worker stopped",5000);
     }
   }
@@ -280,17 +442,9 @@ async function verifyRouter(context,observe) {
   const current=()=>routers(store).find(row=>row.name==="持续协调");
   async function open() {
     gateway=Bun.spawn([process.execPath,entry,"web","--no-open"],{cwd:root,env:process.env,stdout:"pipe",stderr:"inherit"});
-    let url="";
-    const reader=gateway.stdout.getReader();
-    while(!url.includes("\n")) {
-      const {value,done}=await reader.read();
-      assert.ok(!done);
-      url+=Buffer.from(value).toString();
-    }
-    reader.releaseLock();
     page=await context.newPage();
     observe(page);
-    await page.goto(url.trim());
+    await page.goto(await loginURL(gateway));
     await click(page,"Router");
     if(current()) await page.getByRole("button",{name:/持续协调/}).click();
   }
@@ -355,8 +509,7 @@ async function verifyRouter(context,observe) {
     routerContinue=true;
     await page?.close();
     await stop();
-    const pid=current()?.pid;
-    if(pid) try {process.kill(pid,"SIGKILL");} catch {}
+    // The outer fixture requests a cooperative exit via closeRouters().
   }
 }
 
@@ -437,6 +590,7 @@ try {
   let page=await context.newPage();
   const clientErrors=[];
   const observe=p=>p.on("pageerror",error=>clientErrors.push(error.message));
+  await verifyAutomaticWorker(context,PtySession,observe);
   observe(page);
   await page.goto(app.url);
   await page.getByRole("heading",{name:"工单看板"}).waitFor();
@@ -499,7 +653,6 @@ try {
   await received;
   assert.equal(submission?.requestId,originalId);
   await page.close();
-  allowResult=true;
   const tickets=await until(()=>{
     const jobs=store.run("dispatch.jobs");
     return jobs.length===2 && jobs;
@@ -511,10 +664,25 @@ try {
   assert.equal(primaryRouter().pid,mainIdentity.pid);
   assert.deepEqual(primaryRouter().tickets.sort(),[primary.id,secondary.id].sort());
   console.log("PASS browser submits to real Router with tab closed");
+  // Disconnect a real terminal during the first automatic turn. It must
+  // finish the PoC without another assignment or anyone draining the screen.
+  const active=await context.newPage();
+  observe(active);
+  await active.goto(app.origin);
+  await active.getByRole("region",{name:"执行中"}).getByText(compatibility,{exact:true}).click();
+  await click(active,"打开网页终端");
+  await active.getByRole("region",{name:"OMP 网页终端"}).getByText("可输入",{exact:true}).waitFor();
+  const attached=store.run("show",{id:primary.id});
+  assert.equal(attached.assignments.length,1);
+  assert.equal(attached.assignments[0].mode,"pty");
+  await active.close();
+  allowResult=true;
   const delivered=await until(()=>{
     const t=store.run("show",{id:primary.id});
     return t.delivery && t.presence==="offline" && t;
   },"Worker delivers after closing browser tab");
+  assert.equal(delivered.assignments.length,1);
+  assert.equal(delivered.session.id,attached.session.id);
   assert.ok(readFileSync(join(delivered.dir,"poc","check.mjs"),"utf8").includes("WEB_POC_OK"));
   assert.ok(!existsSync(join(project,"poc")));
   assert.ok(store.run("history",{id:primary.id}).some(row=>row.action==="command" && row.detail.name==="export-check"));

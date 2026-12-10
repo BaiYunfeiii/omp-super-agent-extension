@@ -1,5 +1,6 @@
 import React,{lazy,Suspense,useEffect,useState} from "react";
 import {api,pathId,useResource} from "./api.js";
+import {workerTerminal} from "./worker-terminal.js";
 import {DateLabel,Dialog,Icon,Notice,SafeMarkdown} from "./ui.jsx";
 
 const Terminal=lazy(()=>import("./ticket-terminal.jsx"));
@@ -223,7 +224,8 @@ function SessionDetail({id,main,autoOpen,onOpened,onChange,board,onTicket,naviga
   const s=detail.data;
   if(!s) return <Notice error={detail.error}>正在读取会话…</Notice>;
   const router=s.role==="router", offline=s.presence==="offline", online=s.presence==="online";
-  const canOpen=(online && s.mode==="pty") || (offline && (router || (s.hasSession && s.phase!=="stopped")));
+  const access=router?null:workerTerminal(s);
+  const canOpen=router?(online || offline):access.canOpen;
   const canStart=!router && offline && !["stopped","check"].includes(s.phase) && (!s.sid || s.hasSession);
   const running=router?s.phase==="working":s.busy;
   const locked=busy || !!s.controlPending || running || (!router && !s.controllable);
@@ -248,7 +250,7 @@ function SessionDetail({id,main,autoOpen,onOpened,onChange,board,onTicket,naviga
     {!router && offline && s.sid && !s.hasSession && <Notice>找不到原会话文件，请先核对历史。</Notice>}
     {running && <p className="agent-hint">请等当前工作结束后再退出或重启。</p>}
     {online && !router && !s.controllable && <p className="agent-hint">当前 Worker 尚不可远程控制。请核对原终端或等待下一次心跳。</p>}
-    {online && s.mode!=="pty" && <p className="agent-hint">当前由{modes[s.mode] || "其他进程"}占用。释放后可从网页恢复。</p>}
+    {!router && !terminal && (!offline || canOpen) && <p className="agent-hint">{access.hint}</p>}
     {s.reason && <p className="ticket-reason">{s.reason}</p>}
     <Notice error={s.historyError}/>
     {s.controlPending && <Notice>正在等待{s.controlPending==="exit"?"退出":"重启"}…</Notice>}

@@ -105,7 +105,9 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
     if(input.action==="open") {
       if(Object.keys(input).length!==1) return error(c,"打开会话只接受工单编号",400);
       const ticket=store.run("show",{id});
-      if(!ticket.session || !ticket.historyFilePresent) return error(c,"工单还没有可打开的原会话",409);
+      if(!ticket.session || (!ticket.historyFilePresent && !ticket.hosted)) return error(c,"工单还没有可打开的原会话",409);
+      if(ticket.mode==="rpc" && ticket.presence==="online")
+        return error(c,"旧版后台 RPC 正在运行。请等待它释放会话，再打开终端。",409);
       if(ticket.presence!=="offline" && !(ticket.presence==="online" && hasTerminal(store,ticket.id)))
         return error(c,"会话仍在使用或占用不明。请回到已有窗口，或等后台释放后再打开",409);
       await openNative({id:ticket.id,entry,home:store.home});

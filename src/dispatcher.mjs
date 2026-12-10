@@ -3,7 +3,7 @@ import {setTimeout as sleep} from "node:timers/promises";
 import {inside} from "./common.mjs";
 
 function queuedAction(ticket) {
-  if (ticket.phase!=="working" || ticket.hold || ticket.question ||
+  if (ticket.dispatchRunnable===false || ticket.phase!=="working" || ticket.hold || ticket.question ||
       ticket.handoff || ticket.pending.some(row=>row.state!=="queued")) return null;
   const job=ticket.pending[0];
   return job && (!ticket.block || job.detail?.reason==="clue") ? job : null;
@@ -15,7 +15,7 @@ function noticeKey(ticket) {
     const owner=ticket.assignments?.at(-1)?.id ?? ticket.pending[0]?.action ?? ticket.rev;
     return "owner:"+createHash("sha256").update(String(owner)).digest("hex");
   }
-  if (ticket.presence!=="offline") return null;
+  if (ticket.presence!=="offline" && !(ticket.presence==="online" && ticket.hosted)) return null;
   if (ticket.launchFailure && ticket.phase==="paused") return "launch:"+ticket.launchFailure.action;
   if (ticket.phase==="waiting" && ticket.question) return "question:"+ticket.question.id;
   if (ticket.phase==="check") {
@@ -36,11 +36,12 @@ function overlaps(ticket, other) {
     inside(ticket.dir,other.dir) || inside(other.dir,ticket.dir);
 }
 
-// runWorker resolves after the process exits and its ownership record has been
-// settled. It can return {busy:true} when another launcher owns the attempt.
+// A detached launcher returns {hosted:true} once bound. Observe its generation
+// in SQLite without taking a terminal connection or holding a slot after idle.
+// A competing launcher can return {busy:true}.
 // notify receives the ticket and event key after a durable notification claim.
-export async function runDispatcher({store,runWorker,notify,idleMs=3000,pollMs=250,maxWorkers=2,signal}) {
-  const active=new Map(), finished=[], busy=new Map(), failed=new Set();
+export async function runDispatcher({store,runWorker,notify,idleMs=3000,pollMs=250,maxWorkers=2,signal,watchLauncher}) {
+  const active=new Map(), finished=[], busy=new Map(), failed=new Set(), watching=new Map();
   let idleSince=Date.now();
   try {
     while (!signal?.aborted) {
@@ -48,10 +49,16 @@ export async function runDispatcher({store,runWorker,notify,idleMs=3000,pollMs=2
       if (finished.length) {
         for (const {ticket,action,result,error} of finished.splice(0)) {
           const current=jobs.find(row=>row.id===ticket.id);
+          if(result?.hosted && current?.hosted && current.assignments.at(-1)?.autoAction===action)
+            watching.set(ticket.id,current.assignments.at(-1).id);
           if (!current || current.presence!=="offline" || queuedAction(current)?.action!==action) continue;
           if (result?.busy || error?.code==="OSA_WORKER_BUSY") {
             const attempts=(busy.get(action)?.attempts ?? 0)+1;
-            busy.set(action,{attempts,after:Date.now()+Math.max(4*pollMs,100)});
+            if(result?.preparing && attempts>=4) {
+              store.run("dispatch.fail",{id:ticket.id,action,reason:"工作目录准备未完成，请核对目录和启动记录后重试"});
+              continue;
+            }
+            busy.set(action,{attempts,after:Date.now()+Math.min(5000,Math.max(4*pollMs,100)*attempts)});
             continue;
           }
           failed.add(action);
@@ -70,21 +77,27 @@ export async function runDispatcher({store,runWorker,notify,idleMs=3000,pollMs=2
         catch (error) { console.error(ticket.id+" 的桌面提醒未能确认 · "+error.message); }
       }
 
-      const foreign=jobs.filter(ticket=>!active.has(ticket.id) &&
-        (ticket.presence==="starting" || (ticket.presence==="online" && ticket.pending.length)));
       const occupied=store.run("dispatch.occupied");
-      let pending=foreign.some(ticket=>ticket.pending.length);
+      for(const [id,generation] of watching) {
+        const current=occupied.find(row=>row.id===id);
+        if(!current || current.presence==="unknown" || current.assignments?.at(-1)?.id!==generation)
+          watching.delete(id);
+      }
+      const foreign=occupied.filter(ticket=>!active.has(ticket.id) && (ticket.backgroundSlot ??
+        (ticket.presence==="starting" || (ticket.presence==="online" && ticket.pending.length))));
+      let pending=watching.size>0 || foreign.some(ticket=>ticket.presence!=="unknown" && ticket.pending.length) ||
+        (!!watchLauncher && occupied.some(t=>t.owner?.launcher===watchLauncher && t.presence!=="unknown"));
       for (const ticket of jobs) {
         const job=queuedAction(ticket);
         if (!job || ticket.presence!=="offline" || active.has(ticket.id) || failed.has(job.action)) continue;
         const delay=busy.get(job.action);
-        if (delay?.attempts>=2) continue;
         const blockers=occupied.filter(other=>overlaps(ticket,other));
         // Unknown owners require reconciliation. A known live owner can still finish.
         if (blockers.length) {
           pending ||= blockers.every(other=>["starting","online"].includes(other.presence));
           continue;
         }
+        if(foreign.filter(other=>other.presence==="unknown").length>=maxWorkers) continue;
         pending=true;
         if (active.size+foreign.length>=maxWorkers || (delay && Date.now()<delay.after) ||
             [...active.values()].some(other=>overlaps(ticket,other.ticket))) continue;

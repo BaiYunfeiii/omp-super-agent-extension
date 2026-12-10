@@ -53,7 +53,7 @@ test("detached PTY survives relay SIGKILL, authenticates reconnect and arbitrate
   };
   function connect(start=false,auth=hello()) {
     const child=spawn("node",["-e",relay],{windowsHide:true,stdio:["pipe","pipe","inherit"],
-      env:{...process.env,OSA_PIPE:pipe,OSA_SECRET:secret,FIXTURE:fixture,START:start?"1":"0"}});
+      env:{...process.env,OSA_PIPE:pipe,OSA_SECRET:secret,OSA_AUTO_ACTION:"test",FIXTURE:fixture,START:start?"1":"0"}});
     children.push(child);
     const send=msg=>child.stdin.write(JSON.stringify(msg)+"\n");
     const lines=createInterface({input:child.stdout})[Symbol.asyncIterator]();
@@ -88,6 +88,11 @@ test("detached PTY survives relay SIGKILL, authenticates reconnect and arbitrate
     const second=connect(), resumed=await second.read("snapshot");
     expect(resumed.writer).toBe(true);
     expect(resumed.pid).toBe(original.pid);
+    const retire=()=>{
+      const nonce=randomBytes(32).toString("hex");
+      return {type:"retire",nonce,proof:sign("retire:"+nonce)};
+    };
+    expect(await connect(false,retire()).read("idle")).toBeNull();
     expect(resumed.data).toContain(sid);
     expect([...resumed.data.matchAll(/tick-(\d{13})/g)].some(([,t])=>+t>=from && +t<=to)).toBe(true);
     const viewer=connect();
@@ -111,8 +116,26 @@ test("detached PTY survives relay SIGKILL, authenticates reconnect and arbitrate
     viewer.send({type:"input",data:"x"});
     let output="";
     while(!output.includes("received-x")) output+=(await second.read("output")).data;
-    viewer.send({type:"input",data:"q"});
-    expect((await second.read("exit")).code).toBe(0);
+    second.child.kill();
+    // A read-only connection also keeps the terminal alive.
+    viewer.send({type:"release"});
+    expect((await viewer.read("control")).writer).toBe(false);
+    expect(await connect(false,retire()).read("idle")).toBeNull();
+    viewer.child.kill();
+    expect(await connect(false,retire()).read("idle")).toBeNull();
+    await sleep(2200);
+    expect(await connect(false,{...retire(),proof:"0".repeat(64)}).read("idle")).toBeNull();
+    const probe=connect(false,retire());
+    expect((await probe.read("idle")).proof).toBe(sign("idle:"+probe.auth.nonce));
+    expect(await connect().read("snapshot")).toBeNull();
+    // Losing the DB idle check releases the host-side reservation.
+    const closed=once(probe.child,"exit");
+    probe.child.kill();
+    await closed;
+    const final=connect();
+    expect((await final.read("snapshot")).pid).toBe(original.pid);
+    final.send({type:"input",data:"q"});
+    expect((await final.read("exit")).code).toBe(0);
     let goneHost=false;
     for(let i=0;i<50 && !goneHost;i++) {
       try {process.kill(host.pid,0);await sleep(100);}
@@ -122,4 +145,4 @@ test("detached PTY survives relay SIGKILL, authenticates reconnect and arbitrate
   } finally {
     for(const child of children) if(child.exitCode===null && child.signalCode===null) child.kill();
   }
-},15000);
+},25000);

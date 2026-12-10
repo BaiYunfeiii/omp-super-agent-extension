@@ -96,7 +96,7 @@ function detail(t) {
     attachments:t.attachments.map(({id,name,source,bytes})=>({id,name,source,bytes})),
     access:{write,readRoots:t.access.readRoots.map(root=>root.path),commands:Object.keys(t.access.commands)},
     files:write==="readonly"?[]:t.files,
-    hasSession:t.historyFilePresent,actions:available(t),
+    hasSession:t.historyFilePresent,hosted:t.hosted,mode:t.mode,background:t.background,actions:available(t),
   };
 }
 

@@ -16,10 +16,10 @@ const row=(store,id)=>id.startsWith("R") ? routerOwner(store,id) : store.db.quer
 ).get(id);
 export const hasTerminal=(store,id)=>!!row(store,id);
 
-export async function ensureTerminal(store,id,entry,signal,{first=false,previous}={}) {
+export async function ensureTerminal(store,id,entry,signal,{first=false,previous,autoAction}={}) {
   const router=id.startsWith("R");
   const ticket=router ? null : store.run("show",{id});
-  if(!router) must((ticket.session || first) && !ticket.handoff,"需要已绑定的原会话");
+  if(!router) must((ticket.session || first || ticket.hosted) && !ticket.handoff,"需要已绑定的原会话");
   const sid=router ? routerSession(store,id).sid : ticket.session?.id;
   const generation=router ? lastRouterRun(store,id)?.runId : ticket.assignments.at(-1)?.id;
   if(previous!==undefined) must((previous??"")===(generation??""),"运行实例已变化，请刷新");
@@ -30,29 +30,47 @@ export async function ensureTerminal(store,id,entry,signal,{first=false,previous
     const name="osa-"+randomUUID();
     const pipe=process.platform==="win32" ? "\\\\.\\pipe\\"+name : join(tmpdir(),name+".sock");
     const env={...process.env,OSA_HOME:store.home,OSA_PIPE:pipe,OSA_HOST_SID:sid??"",OSA_PREVIOUS:generation??"",
-      OSA_SECRET:randomBytes(32).toString("hex")};
+      OSA_SECRET:randomBytes(32).toString("hex"),OSA_AUTO_ACTION:autoAction??"",
+      OSA_AUTO_DISPATCHER:autoAction?String(process.pid):""};
     if(env.OSA_OMP_CLI) env.OSA_OMP_CLI=resolve(env.OSA_OMP_CLI);
     child=spawn("node",[host,process.execPath,entry,router?"hosted-router":"hosted-worker",id],{
       env,detached:true,windowsHide:true,stdio:"ignore",
     });
     child.once("error",()=>{failure="无法启动终端宿主，请检查 Node.js 和 node-pty";});
     child.unref();
-  } else must(hasTerminal(store,id),"原会话由其他进程占用或待核对，请先查看工单");
+  } else {
+    if(autoAction) return {busy:true};
+    must(presence!=="unknown",lost);
+    must(hasTerminal(store,id),ticket?.mode==="rpc"
+      ?"旧版后台 RPC 正在运行，请等待它释放原会话后再打开终端"
+      :"独立本机窗口正在使用原会话，请回到该窗口或等它退出");
+  }
   // Concurrent opens may start two launchers. Only the SQLite reservation winner
   // can start OMP. Both clients discover that same generation.
-  const deadline=Date.now()+30000;
+  const deadline=Date.now()+(autoAction?60000:30000);
   while(Date.now()<deadline) {
     signal.throwIfAborted();
     const r=row(store,id);
+    if(autoAction && r?.state==="online" && ownerPresence(r)==="online") return {hosted:true};
     if(r && r.state!=="starting") {
       must(ownerPresence(r)==="online" && r.sid && (!sid || r.sid===sid),lost);
       return r;
     }
+    if(autoAction && !r && (child?.exitCode===75 || store.owner(id))) return {busy:true};
+    if(autoAction && !r && child?.exitCode===76) return {busy:true,preparing:true};
     if(!r && (failure || child?.exitCode!=null || child?.signalCode))
       throw Error(failure || "终端启动失败，请核对原会话、目录占用和本机 OMP 环境");
     await Bun.sleep(100);
   }
   throw Error("等待终端绑定超时，请刷新工单核对占用");
+}
+
+export function startAutomaticWorker(store,ticket,entry) {
+  const action=ticket.pending.find(job=>job.state==="queued")?.action;
+  must(action,"没有可领取的派工");
+  return ensureTerminal(store,ticket.id,entry,new AbortController().signal,{
+    first:true,previous:ticket.assignments.at(-1)?.id??"",autoAction:action,
+  });
 }
 
 export async function linkTerminal({store,id,entry,signal,receive,closed}) {

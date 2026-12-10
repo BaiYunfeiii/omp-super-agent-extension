@@ -122,6 +122,46 @@ try {
   await checkWidth("sessions-mobile");
   await click("看板");
   await heading("工单看板");
+  // Exercise old and new Gateway payloads without attaching to a real terminal.
+  // The workbench-browser acceptance separately connects to a running OMP.
+  let state={presence:"online",mode:"rpc",hosted:false,background:true,hasSession:true};
+  await page.route(app.origin+"/api/sessions/"+id,async route=>{
+    const response=await route.fetch();
+    await route.fulfill({response,json:{...await response.json(),...state}});
+  });
+  await page.route(app.origin+"/api/tickets/"+id,async route=>{
+    const response=await route.fetch(),data=await response.json();
+    data.ticket={...data.ticket,...state};
+    if(state.mode==="rpc") {
+      delete data.ticket.mode;
+      delete data.ticket.hosted;
+    }
+    await route.fulfill({response,json:data});
+  });
+  await page.getByText("整理练习记录",{exact:true}).first().click();
+  const dialog=page.getByRole("dialog");
+  const web=dialog.getByRole("button",{name:"打开网页终端",exact:true});
+  const native=dialog.getByRole("button",{name:"打开原生 OMP",exact:true});
+  for(const [change,label,enabled] of [
+    [{},/旧版后台 RPC/,false],
+    [{mode:"native",background:false},/独立的本机终端/,false],
+    [{mode:"pty",hosted:true,background:true,presence:"unknown"},/会话占用待核对/,false],
+    [{presence:"starting",hasSession:false},/Worker 正在启动/,false],
+    [{presence:"online"},/可随时接入当前 Worker/,true],
+  ]) {
+    Object.assign(state,change);
+    await dialog.getByText(label).waitFor();
+    assert.equal(await web.isEnabled(),enabled);
+    assert.equal(await native.isEnabled(),enabled);
+  }
+  await click("管理 Worker");
+  await heading("Worker");
+  await page.getByText(/可随时接入当前 Worker/).waitFor();
+  assert.ok(await button("打开网页终端").isEnabled());
+  Object.assign(state,{mode:"rpc",hosted:false,hasSession:true});
+  await page.getByText(/旧版后台 RPC/).waitFor();
+  assert.equal(await button("打开网页终端").count(),0);
+  console.log("PASS old RPC, native, uncertain and starting owners stay protected; online PTY attaches before history");
   assert.deepEqual(errors,[]);
   assert.equal(store.get(id).goal,"整理练习记录");
   assert.ok(!store.owner(id));

@@ -35,7 +35,8 @@ function fixture(tickets, runWorker, manual=[]) {
     store, idleMs:15, pollMs:5,
     runWorker:row=>runWorker(tickets.find(current=>current.id===row.id)),
     notify:(row,key)=>{
-      if (key.startsWith("report:")) assert.equal(tickets.find(ticket=>ticket.id===row.id).presence,"offline");
+      if (key.startsWith("report:") && !row.hosted)
+        assert.equal(tickets.find(ticket=>ticket.id===row.id).presence,"offline");
       notices.push([row.id,key]);
     },
   })};
@@ -87,11 +88,11 @@ test("dispatch backs off transient start contention and does not pause the queue
   let attempts=0;
   const {run,notices}=fixture(tickets,async row=>{
     attempts++;
-    if (attempts===1) return {busy:true};
+    if (attempts<=3) return {busy:true};
     Object.assign(row,{phase:"accepted",pending:[],delivery:{version:"V1"}});
   });
   await run();
-  assert.equal(attempts,2);
+  assert.equal(attempts,4);
   assert.deepEqual(notices,[["T1","report:V1"]]);
 });
 
@@ -108,4 +109,35 @@ test("dispatch waits for a manually opened Worker to release the directory",asyn
   manual.presence="offline";
   await done;
   assert.deepEqual(notices,[["T2","report:V1"]]);
+});
+
+test("bound PTY remains observable after delivery, frees capacity, keeps its directory and only notifies once",async()=>{
+  const t=ticket("T1","shared"),same=ticket("T2","shared"),other=ticket("T3","other");
+  const legacy=ticket("T4","legacy",{presence:"online",backgroundSlot:true,pending:[]});
+  const started=[];
+  const {run,notices}=fixture([t,same,other],async row=>{
+    started.push(row.id);
+    if(row===t) {
+      Object.assign(t,{presence:"online",hosted:true,backgroundSlot:true,
+        assignments:[{id:"generation",autoAction:"T1-job"}]});
+      return {hosted:true};
+    }
+    Object.assign(row,{phase:"accepted",pending:[]});
+  },[legacy]);
+  const done=run();
+  try {
+    await sleep(35);
+    assert.deepEqual(started,["T1"]);
+    Object.assign(t,{phase:"review",delivery:{version:"V1"},pending:[],backgroundSlot:false});
+    await sleep(40);
+    assert.deepEqual(started,["T1","T3"]);
+    assert.deepEqual(notices,[["T1","report:V1"]]);
+    Object.assign(t,{phase:"waiting",delivery:null,question:{id:"Q2"}});
+    await sleep(35);
+    assert.deepEqual(notices,[["T1","report:V1"],["T1","question:Q2"]]);
+  } finally {Object.assign(t,{presence:"offline",hosted:false});}
+  await done;
+  await run();
+  assert.deepEqual(started,["T1","T3","T2"]);
+  assert.equal(notices.length,2);
 });
