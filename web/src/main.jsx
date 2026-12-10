@@ -4,7 +4,9 @@ import { api, pathId, useResource } from "./api.js";
 import { Dialog, Icon, Notice } from "./ui.jsx";
 import { Settings } from "./settings.jsx";
 import { TicketDetail } from "./ticket-detail.jsx";
+import { AgentPage } from "./agent-page.jsx";
 import "./styles.css";
+import "./agents.css";
 
 const lanes = [
   ["queue","排队"],["running","执行中"],["attention","待我处理"],["done","已完成"],
@@ -26,14 +28,18 @@ function readRoute() {
     ticket:fragment.get("ticket"),
     section:fragment.get("settings"),
     project:fragment.get("project"),
+    page:["router","worker","sessions"].includes(fragment.get("page")) ? fragment.get("page") : null,
+    session:fragment.get("session"),
   };
 }
 
-function routeTo({ticket,section,project} = {}) {
+function routeTo({ticket,section,project,page,session} = {}) {
   const fragment = new URLSearchParams();
   if (ticket) fragment.set("ticket",ticket);
   if (section) fragment.set("settings",section);
   if (project && section) fragment.set("project",project);
+  if (page) fragment.set("page",page);
+  if (page && session) fragment.set("session",session);
   location.hash = fragment.toString();
 }
 
@@ -73,15 +79,17 @@ function useAttention(tickets) {
   return {notices,dismiss:id=>setNotices(current=>current.filter(item=>item.id!==id))};
 }
 
-function Header({settings,onNew}) {
+function Header({current,onNew}) {
   return <header className="topbar">
-    <a href="#" className="brand"><Icon name="ticket" size={27}/>工单工作台</a>
+    <a href="#" className="brand" title="Super Agent · 统一协调多个独立工作的 Agent">
+      <Icon name="agents" size={27}/>Agent 工作台
+    </a>
     <nav className="primary-nav" aria-label="主导航">
-      <button type="button" onClick={()=>routeTo()} aria-current={settings?undefined:"page"}>看板</button>
-      {settings && <button type="button" onClick={()=>routeTo({section:"permissions"})} aria-current="page">设置</button>}
+      {[[null,"看板"],["router","Router"],["worker","Worker"],["sessions","会话管理"],["settings","设置"]].map(([page,label])=>
+        <button type="button" key={label} onClick={()=>routeTo(page==="settings"?{section:"permissions"}:{page})}
+          aria-current={current===page?"page":undefined}>{label}</button>)}
     </nav>
-    {!settings && <div className="top-actions">
-      <button type="button" onClick={()=>routeTo({section:"permissions"})} className="settings-link"><Icon name="settings" size={23}/>设置</button>
+    {current!=="settings" && <div className="top-actions">
       <button className="button primary new-ticket" onClick={onNew}>新建并派工</button>
     </div>}
   </header>;
@@ -258,21 +266,24 @@ function App() {
     window.addEventListener("hashchange",update);
     return ()=>window.removeEventListener("hashchange",update);
   },[]);
-  const openTicket=id=>routeTo({ticket:id});
+  const openTicket=id=>routeTo({page:route.page,session:route.session,ticket:id});
   const authError=login.error || (feed.error?.status===401 ? feed.error:null);
   return <>
-    <Header settings={!!route.section} onNew={()=>setNewTicket(true)}/>
-    {login.loading ? <main className="connection-page"><h1>工单工作台</h1><p role="status">正在连接本机工作台…</p></main> :
+    <Header current={route.section?"settings":route.page} onNew={()=>setNewTicket(true)}/>
+    {login.loading ? <main className="connection-page"><h1>Agent 工作台</h1><p role="status">正在连接本机工作台…</p></main> :
     authError ? <main className="connection-page">
       <h1>请重新打开工作台</h1><p>使用本机启动器提供的链接登录。</p><Notice error={authError}/>
     </main> : <>
       {feed.error && <div className="page-notice"><Notice error={feed.error}/></div>}
       {route.section ? <Settings section={route.section} project={route.project || project}
         onNavigate={(section,project)=>routeTo({section,project})} onProjectsChange={feed.reload}/> :
+        route.page ? <AgentPage key={route.page} page={route.page} selected={route.session}
+          board={board} navigate={routeTo} onTicket={openTicket} onChange={feed.reload}/> :
         board ? <Board board={board} project={project} onProject={setProject} filter={filter}
           onFilter={setFilter} onSelect={openTicket}/> :
           <main className="connection-page"><h1>工单看板</h1><p role="status">正在读取工单…</p></main>}
-      {route.ticket && <TicketDetail key={route.ticket} id={route.ticket} onClose={()=>routeTo()}
+      {route.ticket && <TicketDetail key={route.ticket} id={route.ticket} onClose={()=>openTicket(null)}
+        onWorker={()=>routeTo({page:"worker",session:route.ticket})}
         onBoardChange={feed.reload} onProjectSettings={project=>routeTo({section:"permissions",project})}/>}
       {newTicket && <DispatchDialog projects={board?.projects || []} project={project}
         onClose={()=>setNewTicket(false)} onQueued={feed.reload} onSelect={openTicket}/>}

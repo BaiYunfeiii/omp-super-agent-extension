@@ -6,27 +6,32 @@ import {tmpdir} from "node:os";
 import {fileURLToPath} from "node:url";
 import {requireThat as must} from "./common.mjs";
 import {ownerPresence} from "./store.mjs";
+import {routerSession,routerOwner,lastRouterRun} from "./routers.mjs";
 
 const host=fileURLToPath(new URL("./pty-host.mjs",import.meta.url));
-const lost="托管终端身份或占用无法确认，请核对原进程。未重启 Worker";
-const row=(store,id)=>store.db.query(
+const lost="托管终端身份或占用无法确认，请核对原进程。未重启";
+const row=(store,id)=>id.startsWith("R") ? routerOwner(store,id) : store.db.query(
   "SELECT terminals.*,launcher,pid,sid,state,seen FROM terminals JOIN owners USING(id,token) WHERE id=?"
 ).get(id);
 export const hasTerminal=(store,id)=>!!row(store,id);
 
-async function locate(store,id,entry,signal) {
-  const ticket=store.run("show",{id});
-  must(ticket.session && !ticket.handoff,"需要已绑定的原会话");
-  const sid=ticket.session.id;
+export async function ensureTerminal(store,id,entry,signal,{first=false,previous}={}) {
+  const router=id.startsWith("R");
+  const ticket=router ? null : store.run("show",{id});
+  if(!router) must((ticket.session || first) && !ticket.handoff,"需要已绑定的原会话");
+  const sid=router ? routerSession(store,id).sid : ticket.session?.id;
+  const generation=router ? lastRouterRun(store,id)?.runId : ticket.assignments.at(-1)?.id;
+  if(previous!==undefined) must((previous??"")===(generation??""),"运行实例已变化，请刷新");
+  const presence=router ? ownerPresence(routerOwner(store,id)) : ticket.presence;
   let child, failure;
-  if(ticket.presence==="offline") {
-    must(entry && ticket.historyFilePresent,"原会话不可用");
+  if(presence==="offline") {
+    must(entry && (router || !sid || ticket.historyFilePresent),"原会话不可用");
     const name="osa-"+randomUUID();
     const pipe=process.platform==="win32" ? "\\\\.\\pipe\\"+name : join(tmpdir(),name+".sock");
-    const env={...process.env,OSA_HOME:store.home,OSA_PIPE:pipe,OSA_HOST_SID:sid,
+    const env={...process.env,OSA_HOME:store.home,OSA_PIPE:pipe,OSA_HOST_SID:sid??"",OSA_PREVIOUS:generation??"",
       OSA_SECRET:randomBytes(32).toString("hex")};
     if(env.OSA_OMP_CLI) env.OSA_OMP_CLI=resolve(env.OSA_OMP_CLI);
-    child=spawn("node",[host,process.execPath,entry,"hosted-worker",id],{
+    child=spawn("node",[host,process.execPath,entry,router?"hosted-router":"hosted-worker",id],{
       env,detached:true,windowsHide:true,stdio:"ignore",
     });
     child.once("error",()=>{failure="无法启动终端宿主，请检查 Node.js 和 node-pty";});
@@ -39,7 +44,7 @@ async function locate(store,id,entry,signal) {
     signal.throwIfAborted();
     const r=row(store,id);
     if(r && r.state!=="starting") {
-      must(r.state==="online" && r.sid===sid && store.run("show",{id}).presence==="online",lost);
+      must(ownerPresence(r)==="online" && r.sid && (!sid || r.sid===sid),lost);
       return r;
     }
     if(!r && (failure || child?.exitCode!=null || child?.signalCode))
@@ -50,7 +55,7 @@ async function locate(store,id,entry,signal) {
 }
 
 export async function linkTerminal({store,id,entry,signal,receive,closed}) {
-  const r=await locate(store,id,entry,signal);
+  const r=await ensureTerminal(store,id,entry,signal);
   signal.throwIfAborted();
   const socket=connect(r.pipe);
   const nonce=randomBytes(32).toString("hex");
@@ -63,7 +68,8 @@ export async function linkTerminal({store,id,entry,signal,receive,closed}) {
     const current=row(store,id);
     return current?.token===r.token && current.pipe===r.pipe && current.secret===r.secret &&
       ownerPresence(current)==="online" && current.pid===r.pid &&
-      current.sid===r.sid && current.launcher===r.launcher && store.get(id).session?.id===r.sid;
+      current.sid===r.sid && current.launcher===r.launcher &&
+      (id.startsWith("R") ? routerSession(store,id).sid : store.get(id).session?.id)===r.sid;
   };
   const watch=setInterval(()=>{try {if(!valid()) fail();} catch {fail();}},2000);
   signal.addEventListener("abort",stop,{once:true});
@@ -107,7 +113,7 @@ export async function linkTerminal({store,id,entry,signal,receive,closed}) {
   };
 }
 
-export async function attachConsole(store,id) {
+export async function attachConsole(store,id,entry) {
   const {stdin,stdout}=process;
   must(stdin.isTTY && stdout.isTTY,"接入托管终端需要交互式终端");
   const controller=new AbortController();
@@ -127,7 +133,7 @@ export async function attachConsole(store,id) {
     stdin.setEncoding("utf8");
     stdin.on("data",input).once("end",finish).resume();
     stdout.on("resize",resize);
-    send=await linkTerminal({store,id,signal:controller.signal,closed:finish,receive(frame){
+    send=await linkTerminal({store,id,entry,signal:controller.signal,closed:finish,receive(frame){
       if(["snapshot","control"].includes(frame.type)) {
         writer=frame.writer;
         resize();

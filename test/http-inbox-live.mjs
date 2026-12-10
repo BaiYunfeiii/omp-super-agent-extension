@@ -12,7 +12,7 @@ const cli=join(repo,".runtime/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js
 const home=join(root,"state"),profile=join(root,"profile"),project=join(root,"project"),wrapper=join(root,"omp.mjs");
 const token=randomBytes(32).toString("base64url"),store=openStore(home);
 const json=(file,obj)=>writeFileSync(file,JSON.stringify(obj));
-let gateway,origin,requests=0,allowAsk=false;
+let gateway,origin,cookie,requests=0,allowAsk=false;
 const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
   const {messages}=await req.json(),last=messages.at(-1),content=JSON.stringify(last.content);
   assert.ok(!JSON.stringify(messages).includes(token));
@@ -59,7 +59,20 @@ async function start() {
     line+=Buffer.from(value).toString();
   }
   reader.releaseLock();
-  origin=new URL(line.trim()).origin;
+  const login=new URL(line.trim());
+  origin=login.origin;
+  const response=await fetch(origin+"/api/login",{method:"POST",headers:{Origin:origin,"Content-Type":"application/json"},
+    body:JSON.stringify({token:new URLSearchParams(login.hash.slice(1)).get("token")})});
+  assert.equal(response.status,200);
+  cookie=response.headers.get("set-cookie").split(";")[0];
+}
+async function manage(id,input,expectFailure=false) {
+  const response=await fetch(origin+"/api/sessions/"+id+(input?"/actions":""),{
+    method:input?"POST":"GET",headers:{Origin:origin,Cookie:cookie,"Content-Type":"application/json"},
+    body:input?JSON.stringify(input):undefined});
+  const result=await response.json();
+  assert.equal(response.ok,!expectFailure,JSON.stringify(result.error));
+  return result;
 }
 async function post(patch={}) {
   const response=await fetch(origin+"/inbox",{method:"POST",
@@ -113,6 +126,48 @@ try {
   assert.equal(ticket().pending.length,0);
   assert.equal(requests,2);
   console.log("PASS HTTP explicit request, RPC progress after Gateway SIGKILL, deduplicated answer and same-session delivery");
+  const previous=await manage(id);
+  assert.equal(previous.runs.length,2);
+  assert.equal(previous.runs[0].mode,"rpc");
+  await manage(id,{action:"start",rev:previous.rev,runId:null});
+  await until(()=>store.db.query("SELECT token FROM worker_runtime WHERE token=?").get(store.owner(id)?.token??""),"Worker control ready");
+  const current=await manage(id);
+  assert.equal(current.mode,"pty");
+  assert.equal(current.sid,session.id);
+  assert.ok(current.controllable);
+  const old={runId:current.runId,rev:current.rev};
+  await manage(id,{action:"restart",...old});
+  await until(()=>ticket().presence==="online" && ticket().owner.pid!==current.pid,"fresh Worker after restart");
+  await until(()=>store.db.query("SELECT token FROM worker_runtime WHERE token=?").get(store.owner(id)?.token??""),"restarted control ready");
+  const resumed=await manage(id);
+  assert.equal(resumed.sid,current.sid);
+  assert.notEqual(resumed.runId,current.runId);
+  await manage(id,{action:"exit",...old},true);
+  await manage(id,{action:"exit",runId:resumed.runId,rev:resumed.rev});
+  await until(()=>!store.owner(id),"graceful Worker exit");
+  assert.equal(ticket().delivery.summary,"HTTP_COMPLETE");
+  console.log("PASS Worker start, restart with same session, stale control rejection and graceful exit");
+  const fresh=store.run("create",{project:"shop",goal:"First interactive launch"});
+  await manage(fresh.id,{action:"start",rev:fresh.rev,runId:null});
+  await until(()=>store.db.query("SELECT token FROM worker_runtime WHERE token=?").get(store.owner(fresh.id)?.token??""),"first interactive control ready");
+  const first=await manage(fresh.id);
+  assert.ok(first.sid);
+  await manage(fresh.id,{action:"exit",runId:first.runId,rev:first.rev});
+  await until(()=>!store.owner(fresh.id),"first interactive exit");
+  const empty=await manage(fresh.id);
+  assert.ok(empty.hasSession && store.get(fresh.id).assignments.at(-1).emptyDigest,"missing empty session proof");
+  await manage(fresh.id,{action:"start",rev:empty.rev,runId:null});
+  await until(()=>store.db.query("SELECT token FROM worker_runtime WHERE token=?").get(store.owner(fresh.id)?.token??""),"empty session restored");
+  const restored=await manage(fresh.id);
+  assert.equal(restored.sid,first.sid);
+  await manage(fresh.id,{action:"exit",runId:restored.runId,rev:restored.rev});
+  await until(()=>!store.owner(fresh.id),"empty session exits again");
+  const history=store.get(fresh.id).session;
+  const {checkHistory}=await import("../src/recovery.mjs");
+  checkHistory(store.get(fresh.id));
+  writeFileSync(history.file,JSON.stringify({type:"session",id:history.id,cwd:project,changed:true})+"\n");
+  assert.throws(()=>checkHistory(store.get(fresh.id)),/损坏/);
+  console.log("PASS first launch and same-ID recovery before any conversation");
 } finally {
   allowAsk=true;
   if(gateway?.exitCode===null && !gateway.signalCode) gateway.kill();

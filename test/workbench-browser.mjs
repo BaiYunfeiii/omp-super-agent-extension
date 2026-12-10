@@ -8,6 +8,7 @@ import {pathToFileURL} from "node:url";
 import {stripVTControlCharacters} from "node:util";
 import {chromium} from "playwright-core";
 import {openStore} from "../src/store.mjs";
+import {routers,routerMessages} from "../src/routers.mjs";
 import {startWorkbench} from "../src/web-server.mjs";
 
 const repo=resolve(import.meta.dir,"..");
@@ -47,6 +48,7 @@ const store=openStore(state);
 let browser, app, tty, ttyExit, ttyEnded=false, terminal="", allowResult=false, followUp;
 let requested=0, submission;
 let waitingOnGateway=false, finishOffline=false;
+let routerWaiting=false,routerContinue=false;
 const compatibility="导出模块兼容性 PoC", discussion="同步脚本调研";
 const question="请选择同步策略";
 
@@ -79,6 +81,16 @@ const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req) {
     if(content.includes("WEB_POC_OK")) return report("PoC 验证通过");
   }
   if(last.role!=="user") return modelReply({content:"已记录"});
+  if(names.includes("osa_route") && content.includes("MANAGED_SLOW")) {
+    routerWaiting=true;
+    while(!routerContinue) await Bun.sleep(75);
+    return modelReply({content:"ROUTER_STILL_ALIVE"});
+  }
+  if(names.includes("osa_route") && content.includes("MANAGED_DISPATCH"))
+    return tool("osa_route","delegate",{goals:["MANAGED_RESULT"]});
+  if(names.includes("osa_route") && content.includes("MANAGED_FOLLOWUP"))
+    return modelReply({content:JSON.stringify(messages).includes("ROUTER_STILL_ALIVE")?"ROUTER_HISTORY_OK":"MISSING"});
+  if(names.includes("osa_work") && content.includes("MANAGED_RESULT")) return report("MANAGED_DELIVERED");
   if(names.includes("osa_route") && content.includes("WEB_ACCEPTANCE")) {
     requested++;
     assert.deepEqual(names,["osa_route"]);
@@ -255,6 +267,90 @@ async function verifyGateway(context,id,PtySession,observe) {
       try {process.kill(owner.pid,"SIGKILL");} catch {}
       await until(()=>!ticket().owner || ticket().presence==="unknown","fixture Worker stopped",5000);
     }
+  }
+}
+
+async function verifyRouter(context,observe) {
+  let gateway,page;
+  const current=()=>routers(store)[0];
+  async function open() {
+    gateway=Bun.spawn([process.execPath,entry,"web","--no-open"],{cwd:root,env:process.env,stdout:"pipe",stderr:"inherit"});
+    let url="";
+    const reader=gateway.stdout.getReader();
+    while(!url.includes("\n")) {
+      const {value,done}=await reader.read();
+      assert.ok(!done);
+      url+=Buffer.from(value).toString();
+    }
+    reader.releaseLock();
+    page=await context.newPage();
+    observe(page);
+    await page.goto(url.trim());
+    await click(page,"Router");
+  }
+  async function stop() {
+    if(gateway) {gateway.kill("SIGKILL");await gateway.exited;gateway=null;}
+  }
+  async function send(line) {
+    await page.getByText("可输入",{exact:true}).waitFor({timeout:45_000});
+    await page.locator(".xterm-helper-textarea").focus();
+    await page.keyboard.type(line);
+    await page.keyboard.press("Enter");
+  }
+  try {
+    await open();
+    await click(page,"新建 Router");
+    await page.getByLabel("会话名称",{exact:true}).fill("持续协调");
+    await page.getByLabel("项目范围",{exact:true}).selectOption("music");
+    await click(page,"创建并打开");
+    await page.getByText("可输入",{exact:true}).waitFor({timeout:45_000});
+    const empty=current();
+    await click(page,"重新启动");
+    await click(page,"确认重启");
+    await until(()=>current().presence==="online" && current().runId!==empty.runId,"empty Router restart");
+    assert.equal(current().sid,empty.sid);
+    await click(page,"打开网页终端");
+    await send("MANAGED_SLOW");
+    await until(()=>routerWaiting,"interactive Router begins");
+    const first=current();
+    assert.ok(first.sid && first.pid && first.runId);
+    await stop();
+    routerContinue=true;
+    await until(()=>routerMessages(store,first.id).some(m=>m.text.includes("ROUTER_STILL_ALIVE")),"offline Router output");
+    await page.close();
+    await open();
+    await click(page,"打开网页终端");
+    await page.locator(".xterm-rows").filter({hasText:"ROUTER_STILL_ALIVE"}).waitFor();
+    assert.equal(current().pid,first.pid);
+    assert.equal(current().sid,first.sid);
+    assert.equal(current().runId,first.runId);
+    await send("/osa run music MANAGED_DISPATCH");
+    const ticket=await until(()=>current().tickets[0],"managed dispatch links ticket");
+    await until(()=>current().phase==="idle","Router idle after dispatch");
+    await shot(page,"managed-router");
+    await click(page,"退出进程");
+    await click(page,"确认退出");
+    await until(()=>current().presence==="offline","Router exits independently");
+    await until(()=>store.get(ticket).delivery?.summary==="MANAGED_DELIVERED","Worker delivers after Router exit");
+    await page.reload();
+    await click(page,"打开网页终端");
+    await send("MANAGED_FOLLOWUP");
+    await page.locator(".xterm-rows").filter({hasText:"ROUTER_HISTORY_OK"}).waitFor();
+    assert.equal(current().sid,first.sid);
+    assert.notEqual(current().runId,first.runId);
+    assert.deepEqual(current().tickets,[ticket]);
+    await send("/quit");
+    await until(()=>current().presence==="offline","Router quit");
+    console.log("PASS persistent Router survives Gateway loss, links dispatch, exits independently and resumes history");
+  } catch(error) {
+    if(page && !page.isClosed()) console.error((await page.locator("body").innerText()).slice(-2400));
+    throw error;
+  } finally {
+    routerContinue=true;
+    await page?.close();
+    await stop();
+    const pid=current()?.pid;
+    if(pid) try {process.kill(pid,"SIGKILL");} catch {}
   }
 }
 
@@ -482,6 +578,7 @@ try {
   await app.close();
   app=null;
   await verifyGateway(context,primary.id,PtySession,observe);
+  await verifyRouter(context,observe);
   assert.deepEqual(clientErrors,[]);
   console.log("PASS browser settings, real Router dispatch and stable replay, closed-tab PoC, same native session and follow-up, answer, acceptance, feedback, and live permissions tightening and reconciliation visibility");
 } finally {

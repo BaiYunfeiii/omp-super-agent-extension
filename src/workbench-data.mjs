@@ -1,6 +1,6 @@
 import {createHash} from "node:crypto";
 import {closeSync,fstatSync,openSync,readSync} from "node:fs";
-import {requireThat as must,text} from "./common.mjs";
+import {directory,identity,requireThat as must,text} from "./common.mjs";
 import {defaultAccess} from "./access.mjs";
 import {phaseLabel} from "./commands.mjs";
 import {userName} from "./preferences.mjs";
@@ -143,12 +143,20 @@ function visibleMessage(buffer,seq) {
   const timestamp=entry.timestamp ?? message.timestamp;
   return body?.trim() ? {seq,role:message.role,text:body,time:typeof timestamp==="string" || typeof timestamp==="number" ? timestamp : undefined} : null;
 }
-function messagesPage(file,before) {
+export function messagesPage(file,before,expected) {
   let fd;
   try { if(file) fd=openSync(file,"r"); }
-  catch(error) { if(error.code!=="ENOENT") throw error; }
+  catch(error) { if(expected || error.code!=="ENOENT") throw error; }
   if(fd===undefined) return {messages:[],nextMessages:null};
   try {
+    if(expected) {
+      const buffer=Buffer.alloc(65536);
+      const lines=buffer.toString("utf8",0,readSync(fd,buffer,0,buffer.length,0)).split(/\r?\n/);
+      let header=JSON.parse(lines.shift());
+      if(header.type==="title") header=JSON.parse(lines.shift());
+      must(header.type==="session" && header.id===expected.id &&
+        identity(directory(header.cwd))===expected.dirIdentity,"历史与当前会话不匹配");
+    }
     const pageEnd=Math.min(before ?? Infinity,fstatSync(fd).size);
     let right=pageEnd, scanned=0, next=null;
     let suffix=Buffer.alloc(0), oversize=false, oldestScanned=right;
@@ -191,11 +199,19 @@ function messagesPage(file,before) {
     return {messages:newest.reverse(),nextMessages:next};
   } finally {closeSync(fd);}
 }
+export function workerMessages(t,before) {
+  try {
+    return messagesPage(t.session?.file,before,t.session && {id:t.session.id,dirIdentity:t.dirIdentity});
+  } catch {
+    return {messages:[],nextMessages:null,historyError:"无法读取原会话，请核对历史文件及会话身份"};
+  }
+}
+
 export function ticketData(store,id,{historyBefore,messagesBefore}={}) {
   id=ticketId(id);
   const t=store.run("show",{id});
   return {ticket:detail(t),...historyPage(store,id,cursor(historyBefore)),
-    ...messagesPage(t.session?.file,cursor(messagesBefore))};
+    ...workerMessages(t,cursor(messagesBefore))};
 }
 
 export function workbenchAction(store,id,input) {

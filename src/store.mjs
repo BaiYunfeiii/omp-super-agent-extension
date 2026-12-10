@@ -1,4 +1,5 @@
 import { Database } from "bun:sqlite";
+import {initRouters} from "./routers.mjs";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -6,7 +7,7 @@ import { isDeepStrictEqual } from "node:util";
 import { configureAccess,defaultAccess,limitAccess } from "./access.mjs";
 import { ticketAttachments,attachmentList } from "./ticket-attachments.mjs";
 import { runValidationCommand } from "./validation-command.mjs";
-import {hydrate,initWorkflow,workflow,controlledWrite,interrupt,pending,asksToWait,revokeWriteAccess,readReference} from "./workflow.mjs";
+import {digest,hydrate,initWorkflow,workflow,controlledWrite,interrupt,pending,asksToWait,revokeWriteAccess,readReference} from "./workflow.mjs";
 import {deliver,prepareTicket} from "./delivery.mjs";
 import {captureDelivery,isGit,verifyWorkspace} from "./workspace.mjs";
 import {initPolicy,resolvePolicy} from "./policy.mjs";
@@ -36,6 +37,7 @@ function webId(value) {
 }
 function webReceipt(row) {
   return row ? {requestId:row.request_id,project:row.project,request:row.request,status:row.status,
+    ...(row.pid ? {pid:row.pid,started:row.started} : {}),
     ids:JSON.parse(row.ids),...(row.error ? {error:row.error} : {})} : null;
 }
 
@@ -53,10 +55,16 @@ export function openStore(home=dataHome()) {
       request_id TEXT PRIMARY KEY,project TEXT NOT NULL,request TEXT NOT NULL,status TEXT NOT NULL,
       ids TEXT NOT NULL DEFAULT '[]',error TEXT,token TEXT,launcher INTEGER,lease_until INTEGER);
     CREATE INDEX IF NOT EXISTS web_requests_status ON web_requests(status);
+    CREATE TABLE IF NOT EXISTS quick_routers(request_id TEXT PRIMARY KEY,pid INTEGER NOT NULL,started TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS dispatch_notices(id TEXT NOT NULL,key TEXT NOT NULL,PRIMARY KEY(id,key));
     CREATE TABLE IF NOT EXISTS owners(id TEXT PRIMARY KEY,token TEXT UNIQUE,dir TEXT,identity TEXT,
       launcher INTEGER,pid INTEGER,sid TEXT,state TEXT,seen TEXT);
     CREATE TABLE IF NOT EXISTS terminals(id TEXT PRIMARY KEY,token TEXT UNIQUE,pipe TEXT,secret TEXT);
+    CREATE TABLE IF NOT EXISTS session_labels(id TEXT PRIMARY KEY,name TEXT,favorite INTEGER DEFAULT 0,archived INTEGER DEFAULT 0);
+    CREATE TABLE IF NOT EXISTS session_preferences(key TEXT PRIMARY KEY,value TEXT);
+    CREATE TABLE IF NOT EXISTS worker_runtime(token TEXT PRIMARY KEY,model TEXT,busy INTEGER,request TEXT);
+    CREATE TRIGGER IF NOT EXISTS forget_worker_runtime AFTER DELETE ON owners
+      BEGIN DELETE FROM worker_runtime WHERE token=OLD.token; END;
     CREATE TRIGGER IF NOT EXISTS forget_terminal AFTER DELETE ON owners
       BEGIN DELETE FROM terminals WHERE token=OLD.token; END;
     CREATE TABLE IF NOT EXISTS history(seq INTEGER PRIMARY KEY,id TEXT,time TEXT,action TEXT,detail TEXT);
@@ -72,7 +80,8 @@ export function openStore(home=dataHome()) {
   };
   const all=()=>db.query("SELECT data FROM tickets ORDER BY rowid DESC").all().map(r=>JSON.parse(r.data));
   const owner=id=>db.query("SELECT * FROM owners WHERE id=?").get(id);
-  const webRequest=id=>db.query("SELECT * FROM web_requests WHERE request_id=?").get(id);
+  const webRows="SELECT w.*,q.pid,q.started FROM web_requests w LEFT JOIN quick_routers q USING(request_id)";
+  const webRequest=id=>db.query(webRows+" WHERE request_id=?").get(id);
   const settings=name=>JSON.parse(db.query("SELECT value FROM project_settings WHERE name=?").get(name)?.value ?? "{}");
   function access(t,policy=effective(t)) {
     const result=limitAccess(t.accessSnapshot,settings(t.project).permissions);
@@ -198,7 +207,7 @@ export function openStore(home=dataHome()) {
   function webDispatch(op,p,a) {
     if(op==="web.context") return webContext(a);
     must(a.kind==="local" && !a.binding && a.source!=="model","仅本机工作台可管理网页委托");
-    if(op==="web.list") return db.query("SELECT * FROM web_requests ORDER BY rowid DESC").all().map(webReceipt);
+    if(op==="web.list") return db.query(webRows+" ORDER BY w.rowid DESC").all().map(webReceipt);
     if(op==="web.claim") {
       const active=db.query("SELECT * FROM web_requests WHERE status='routing'").get();
       if(active) {
@@ -211,6 +220,7 @@ export function openStore(home=dataHome()) {
       const token=randomUUID();
       const claimed=db.query(`UPDATE web_requests SET status='routing',token=?,launcher=?,lease_until=?
         WHERE request_id=? RETURNING *`).get(token,process.pid,Date.now()+webLeaseMs,row.request_id);
+      db.query("DELETE FROM quick_routers WHERE request_id=?").run(row.request_id);
       return {receipt:webReceipt(claimed),token};
     }
 
@@ -341,6 +351,13 @@ export function openStore(home=dataHome()) {
     }
     if(a.kind==="worker") {
       verify(t,a);
+      if(op==="emptyAtShutdown") {
+        must(!t.handoff && t.assignments.at(-1)?.id===o.token,"会话已变化");
+        t.assignments.at(-1).emptyAtShutdown=true;
+        save(t,"empty-session");
+        return;
+      }
+      if(op==="claim" && db.query("SELECT request FROM worker_runtime WHERE token=?").get(o.token)?.request) return null;
       must(["show","history","pulse","ask","block","unblock","claim","progress","report","turnEnd"].includes(op),"Worker 无权执行");
     }
     if(op==="access.adopt") {
@@ -388,10 +405,13 @@ export function openStore(home=dataHome()) {
       db.query("INSERT INTO owners VALUES (?,?,?,?,?,NULL,NULL,'starting',?)")
         .run(t.id,token,t.dir,t.dirIdentity,a.pid,now());
       if(a.terminal) {
-        must(t.session && !t.handoff && a.expected===a.terminal.sid,"原会话已变化，请刷新");
+        must(!t.handoff && a.expected===a.terminal.sid && (t.session?.id ?? null)===a.expected,"原会话已变化，请刷新");
+        if(a.terminal.previous!==undefined)
+          must((t.assignments.at(-1)?.id ?? "")===a.terminal.previous,"运行实例已变化，请刷新");
         db.query("INSERT INTO terminals VALUES (?,?,?,?)").run(t.id,token,a.terminal.pipe,a.terminal.secret);
       }
-      t.assignments.push({id:token,at:now(),dir:t.dir,...(a.background===true?{background:true}:{})});
+      t.assignments.push({id:token,at:now(),dir:t.dir,mode:a.background?"rpc":a.terminal?"pty":"native",
+        ...(a.background===true?{background:true}:{})});
       if(t.handoff) t.handoff.rev=t.rev+1;
       save(t,"reserve",{token});
       return {ticket:t,token};
@@ -400,6 +420,7 @@ export function openStore(home=dataHome()) {
       must(o?.token===a.token && o.state==="starting" && o.launcher===a.launcher,"启动记录已失效");
       checkDir(t);
       must(directory(a.cwd)===t.dir && a.sid && a.file,"会话目录或持久化设置不符");
+      t.assignments.at(-1).pid=a.pid;
       if(t.handoff) return bindCandidate(api,t,a);
       must(!t.session || t.session.id===a.sid,"会话意外分叉，停止派工");
       t.session={id:a.sid,file:a.file};
@@ -411,7 +432,11 @@ export function openStore(home=dataHome()) {
     }
     if(op==="pulse" && a.kind==="worker") {
       db.query("UPDATE owners SET seen=? WHERE id=?").run(now(),t.id);
-      return view(t);
+      if(typeof p.busy!=="boolean") return view(t);
+      const {request}=db.query(`INSERT INTO worker_runtime(token,model,busy) VALUES (?,?,?)
+        ON CONFLICT(token) DO UPDATE SET model=excluded.model,busy=excluded.busy RETURNING request`)
+        .get(o.token,typeof p.model==="string"?p.model.slice(0,160):null,+p.busy);
+      return {...view(t),exitRequested:!!request};
     }
     if(op==="exit" && a.kind==="launcher") {
       must(o?.token===a.token && o.launcher===a.pid,"过期退出记录");
@@ -420,8 +445,17 @@ export function openStore(home=dataHome()) {
         db.query("UPDATE owners SET state='unknown' WHERE id=?").run(t.id);
         return view(save(t,"interrupted"));
       }
+      const runtime=db.query("SELECT * FROM worker_runtime WHERE token=?").get(a.token);
+      const assignment=t.assignments.at(-1);
+      if(assignment.emptyAtShutdown && assignment.session?.file) {
+        try {assignment.emptyDigest=digest(readFileSync(assignment.session.file,"utf8"));}
+        catch { /* Never infer an empty session from a missing or unreadable file. */ }
+      }
+      Object.assign(t.assignments.at(-1),{ended:now(),status:"exited",model:runtime?.model});
       db.query("DELETE FROM owners WHERE id=? AND token=?").run(t.id,a.token);
-      return view(save(t,"exit"));
+      const result=view(save(t,"exit"));
+      if(runtime?.request==="restart" && !["stopped","check"].includes(t.phase)) result.restartRequested=true;
+      return result;
     }
     if(op==="release" && a.kind==="reconciler") {
       must(o && t.rev===p.rev && o.token===a.token,"请刷新占用记录");
@@ -429,6 +463,7 @@ export function openStore(home=dataHome()) {
       must(!o.sid || a.lease==="free","原会话占用不明或仍在运行");
       const evidence=text(p.evidence,"原进程和所有写入任务均已退出的核对依据");
       if(pending(db,t.id).some(x=>x.state==="running")) interrupt(db,t,"失联动作需要核对");
+      Object.assign(t.assignments.at(-1),{ended:now(),status:"released"});
       db.query("DELETE FROM owners WHERE id=? AND token=?").run(t.id,o.token);
       return view(save(t,"release",{evidence}));
     }
@@ -550,5 +585,6 @@ export function openStore(home=dataHome()) {
     }
     db.exec("PRAGMA user_version=1");
   }).immediate();
+  initRouters(api);
   return api;
 }

@@ -132,7 +132,7 @@ function Compose({form,setForm,busy,onSubmit}) {
   </form>;
 }
 
-export function TicketDetail({id,onClose,onBoardChange,onProjectSettings}) {
+export function TicketDetail({id,onClose,onBoardChange,onProjectSettings,onWorker}) {
   const basePath="/api/tickets/"+pathId(id);
   const resource=useResource(basePath,{interval:1800});
   const ticket=resource.data?.ticket;
@@ -202,6 +202,7 @@ export function TicketDetail({id,onClose,onBoardChange,onProjectSettings}) {
       <div className="ticket-meta">
         <span>{ticket.project} / {ticket.id} <span className={"badge "+(ticket.column==="attention"?"amber":"neutral")}>{ticket.label}</span></span>
         <div className="terminal-actions">
+          <button type="button" className="button" onClick={onWorker}>管理 Worker</button>
           {!terminal && <button type="button" className="button" disabled={!ticket.hasSession}
             title={ticket.hasSession?"连接本单的 OMP 终端":"等待 Worker 建立会话"}
             onClick={()=>setTerminal(true)}><Icon name="terminal" size={17}/>打开网页终端</button>}
@@ -257,7 +258,9 @@ export function TicketDetail({id,onClose,onBoardChange,onProjectSettings}) {
       {cursor!=null && <button type="button" className="button load-more" onClick={loadMore} disabled={loadingMore}>
         {loadingMore?"正在读取…":"加载更早记录"}
       </button>}
-      <Timeline items={items} messages={messages}/>
+      {messages && resource.data?.historyError
+        ? <Notice error={resource.data.historyError}/>
+        : <Timeline items={items} messages={messages}/>}
       <Attachments ticket={ticket} busy={busy} onAttach={()=>startForm("attach")}
         onDetach={attachment=>confirm("detach",{attachment})}/>
       <Permissions ticket={ticket} onProjectSettings={onProjectSettings}

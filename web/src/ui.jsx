@@ -2,6 +2,9 @@ import React, { useEffect, useRef } from "react";
 import Markdown from "react-markdown";
 
 const paths = {
+  agents:<><circle cx="12" cy="5" r="3"/><circle cx="5" cy="18" r="3"/><circle cx="19" cy="18" r="3"/><path d="m10.5 8-4 7m7-7 4 7M8 18h8"/></>,
+  star:<path d="m12 3 2.8 5.8 6.4.9-4.6 4.5 1.1 6.4-5.7-3-5.7 3 1.1-6.4-4.6-4.5 6.4-.9Z"/>,
+  search:<><circle cx="10.5" cy="10.5" r="6.5"/><path d="m15.5 15.5 5 5"/></>,
   ticket:<><path d="M20 8V5H4v3a3 3 0 0 1 0 6v3h16v-3a3 3 0 0 1 0-6Z"/><path d="M9 9h6m-6 4h4"/></>,
   settings:<><circle cx="12" cy="12" r="3"/><path d="m10 3-.6 2.4-2 .9-2.2-1.1-2 2 1.1 2.2-.9 2L1 12v2l2.4.6.9 2-1.1 2.2 2 2 2.2-1.1 2 .9L10 23h3l.6-2.4 2-.9 2.2 1.1 2-2-1.1-2.2.9-2L22 14v-2l-2.4-.6-.9-2 1.1-2.2-2-2-2.2 1.1-2-.9L13 3Z" transform="translate(1 0) scale(.92)"/></>,
   filter:<path d="M3 5h18l-7 8v5l-4 2v-7L3 5Z"/>,

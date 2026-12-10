@@ -1,5 +1,7 @@
 #!/usr/bin/env bun
-import {spawn,spawnSync} from "node:child_process";
+import {spawn} from "node:child_process";
+import {sessionLease} from "../src/session-lease.mjs";
+import {reserveRouter,exitRouter} from "../src/routers.mjs";
 import {existsSync} from "node:fs";
 import {join,resolve} from "node:path";
 import {openStore} from "../src/store.mjs";
@@ -44,55 +46,60 @@ async function web(store,args) {
   await app.close();
 }
 
-function lease(id) {
-  if(!id) return "free";
-  const [exe,...args]=command;
-  const r=spawnSync(exe,[...args,"session","lease","--json","--",id],{encoding:"utf8",windowsHide:true,timeout:15000});
-  if(r.status!==0) return "unknown";
-  try {
-    const v=JSON.parse(r.stdout);
-    if(!Array.isArray(v.held)||!Array.isArray(v.unknown)) return "unknown";
-    return v.held.includes(id) ? "held" : v.unknown.includes(id) ? "unknown" : "free";
-  } catch { return "unknown"; }
-}
-async function launch(store,id,background=false,terminal) {
-  const expected=id ? store.get(id).session?.id : null;
+const lease=id=>sessionLease(command,id);
+async function launch(store,id,background=false,terminal,routerId) {
+  const expected=(id ? store.get(id).session?.id : terminal?.sid) ?? null;
   if(background && store.owner(id)) return {busy:true};
   const actor={kind:"launcher",pid:process.pid,expected,lease:lease(expected),background,terminal};
   let reservation;
   try {
-    reservation=id ? store.run("reserve",{id},actor) : null;
+    reservation=id ? store.run("reserve",{id},actor) : routerId ?
+      reserveRouter(store,routerId,{...terminal,launcher:process.pid,lease:actor.lease}) : null;
   } catch(error) {
     if(background && (store.owner(id) || error.code==="OSA_WORKER_BUSY" ||
       /目录与 .* 重叠|已有两个后台 Worker|目录准备中或上次准备中断|准备期间工单已变化/.test(error.message))) return {busy:true};
     throw error;
   }
   const [exe,...args]=command;
+  if(routerId) args.push("--no-extensions","--no-skills","--no-rules","--no-context-files","--no-lsp");
   args.push("--extension",base);
   args.push("--tools",id?"read,task,osa_work":"osa_route");
-  if(expected && !reservation.ticket.handoff) args.push("--resume",expected);
+  if(expected && !reservation.ticket?.handoff) args.push("--resume",expected);
   if(background) args.push("--mode","rpc","--no-title");
   const env={...process.env,PI_AUTO_QA:"0",OSA_HOME:store.home,OSA_ROLE:id?"worker":"router",
     OSA_TICKET:id||"",OSA_TOKEN:reservation?.token||"",OSA_LAUNCHER:String(process.pid),
     OSA_DISPATCH_RUNTIME:process.execPath,OSA_ENTRY:entry,...(process.env.OSA_OMP_CLI ? {OSA_OMP_CLI:script} : {})};
   env.OSA_HOSTED=terminal?"1":"0";
+  env.OSA_BACKGROUND=background?"1":"0";
+  env.OSA_ROUTER_ID=routerId||"";
+  delete env.OSA_WEB_REQUEST_ID;
+  delete env.OSA_WEB_REQUEST_TOKEN;
   let clean=false, child;
   try {
-    child=spawn(exe,args,{cwd:reservation?.ticket.dir || process.cwd(),env,
+    child=spawn(exe,args,{cwd:routerId ? store.home : reservation?.ticket.dir || process.cwd(),env,
       stdio:background?"pipe":"inherit",windowsHide:true});
-    const code=background ? await waitForWorker(child,()=>store.run("show",{id})) : await new Promise((ok,fail)=>{
+    const code=background ? await waitForWorker(child,()=>store.run("show",{id}),
+      ()=>store.db.query("SELECT request FROM worker_runtime WHERE token=?").get(reservation.token)?.request
+    ) : await new Promise((ok,fail)=>{
       child.once("error",fail);
       child.once("close",code=>ok(code ?? 1));
     });
     clean=code===0;
     if(!background) process.exitCode=code;
   } finally {
+    if(routerId && exitRouter(store,routerId,reservation.token,clean || !child?.pid)) {
+      const {ensureTerminal}=await import("../src/terminal-client.mjs");
+      await ensureTerminal(store,routerId,entry,new AbortController().signal,{previous:reservation.runId});
+    }
     if(id) {
       const owner=store.owner(id);
       const exitedBeforeBind=background && owner?.state==="starting" && !owner.pid &&
         (child?.exitCode!=null || child?.signalCode!=null);
       const result=store.run("exit",{id,clean:clean || !child?.pid || exitedBeforeBind},{...actor,token:reservation.token});
-      if(!background && shouldWakeDispatcher("run",result)) await startDispatcher(process.execPath,store.home);
+      if(result.restartRequested) {
+        const {ensureTerminal}=await import("../src/terminal-client.mjs");
+        await ensureTerminal(store,id,entry,new AbortController().signal,{previous:reservation.token});
+      } else if(!background && shouldWakeDispatcher("run",result)) await startDispatcher(process.execPath,store.home);
     }
   }
 }
@@ -104,20 +111,27 @@ async function main() {
   try {
     if(cmd==="web") return await web(store,args);
     if(cmd==="router") {
+      if(args.length) {
+        must(args.length===1 && /^R[1-9]\d*$/.test(args[0]),"请使用 osa router 或 osa router R1");
+        return await attachConsole(store,args[0],entry);
+      }
       if(store.run("dispatch.jobs").length) {
         try { await startDispatcher(process.execPath,store.home); }
         catch { console.error("后台派工启动失败，请运行 osa dispatch 重试"); }
       }
       return await launch(store,null);
     }
-    if(cmd==="hosted-worker") {
-      const {OSA_PIPE:pipe,OSA_SECRET:secret,OSA_HOST_SID:sid}=process.env;
+    if(cmd==="hosted-worker" || cmd==="hosted-router") {
+      const {OSA_PIPE:pipe,OSA_SECRET:secret,OSA_HOST_SID:sid,OSA_PREVIOUS:previous}=process.env;
       // Lease probes, Git and OMP all inherit the launcher environment.
       delete process.env.OSA_SECRET;
       delete process.env.OSA_PIPE;
       delete process.env.OSA_HOST_SID;
-      must(pipe && secret && sid,"缺少托管会话信息");
-      return await launch(store,text(args[0],"工单 ID"),false,{pipe,secret,sid});
+      delete process.env.OSA_PREVIOUS;
+      must(pipe && secret && sid!==undefined,"缺少托管会话信息");
+      const terminal={pipe,secret,sid:sid||null,previous};
+      if(cmd==="hosted-router") return await launch(store,null,false,terminal,text(args[0],"Router ID"));
+      return await launch(store,text(args[0],"工单 ID"),false,terminal);
     }
     if(cmd==="worker") {
       const id=text(args[0],"工单 ID");

@@ -5,7 +5,8 @@ import {getCookie, setCookie} from "hono/cookie";
 import {openWorkerTerminal} from "./desktop.mjs";
 import {shouldWakeDispatcher, startDispatcher} from "./start-dispatcher.mjs";
 import {applySettings, boardData, settingsData, ticketData, workbenchAction} from "./workbench-data.mjs";
-import {createWebDispatch} from "./web-dispatch.mjs";
+import {createGatewayDispatch} from "./web-dispatch.mjs";
+import {sessionList,sessionDetail,newRouter,rememberRouter,sessionAction} from "./sessions.mjs";
 import {hasTerminal,linkTerminal} from "./terminal-client.mjs";
 import {httpInbox} from "./http-inbox.mjs";
 
@@ -39,7 +40,7 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
   const loginDeadline=Date.now()+15*60_000;
   let sessionDeadline=0, used=false, origin;
   const app=new Hono();
-  const dispatch=createWebDispatch({store,command,entry});
+  const dispatch=createGatewayDispatch({store,command,entry});
   const inbox=httpInbox({store});
   const authenticated=c=>Date.now()<sessionDeadline && matches(getCookie(c,sessionName),session);
   const error=(c,message,status)=>c.json({error:message},status);
@@ -74,6 +75,11 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
   });
 
   app.get("/api/board",c=>c.json({...boardData(store),submissions:dispatch.list()}));
+  app.get("/api/sessions",c=>c.json({...sessionList(store),submissions:dispatch.list()}));
+  app.get("/api/sessions/:id",c=>c.json(sessionDetail(store,c.req.param("id"),c.req.query("messagesBefore"))));
+  app.post("/api/routers",async c=>c.json(newRouter(store,await json(c)),201));
+  app.post("/api/sessions/:id/actions",async c=>
+    c.json(await sessionAction(store,c.req.param("id"),await json(c),{entry,command})));
   app.post("/api/dispatch",async c=>c.json(dispatch.submit(await json(c)),202));
   app.get("/api/dispatch/:id",c=>{
     const found=dispatch.get(c.req.param("id"));
@@ -136,7 +142,9 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
   const server=Bun.serve({hostname:"127.0.0.1",port,maxRequestBodySize:2*1024*1024,
     fetch(req,server) {
       if(req.headers.get("upgrade")?.toLowerCase()!=="websocket") return app.fetch(req);
-      const route=/^\/api\/tickets\/(T[1-9]\d*)\/terminal$/.exec(new URL(req.url).pathname);
+      const path=new URL(req.url).pathname;
+      const route=/^\/api\/tickets\/(T[1-9]\d*)\/terminal$/.exec(path) ||
+        /^\/api\/routers\/(R[1-9]\d*)\/terminal$/.exec(path);
       if(!route || req.method!=="GET" || req.headers.get("host")!==new URL(origin).host ||
          req.headers.get("origin")!==origin || Date.now()>=sessionDeadline ||
          !matches(new Bun.CookieMap(req.headers.get("cookie") || "").get(sessionName),session))
@@ -150,7 +158,10 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
         connections.add(ws);
         ws.data.expire=setTimeout(()=>finish(ws,"登录已失效"),Math.max(0,sessionDeadline-Date.now()));
         linkTerminal({store,entry,id:ws.data.id,signal:ws.data.controller.signal,
-          receive:frame=>{if(ws.send(JSON.stringify(frame))===0) finish(ws);},
+          receive:frame=>{
+            if(frame.type==="snapshot" && ws.data.id.startsWith("R")) rememberRouter(store,ws.data.id);
+            if(ws.send(JSON.stringify(frame))===0) finish(ws);
+          },
           closed:message=>finish(ws,message),
         }).then(send=>{ws.data.send=send;},e=>finish(ws,e.message));
       },

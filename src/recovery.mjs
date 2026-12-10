@@ -19,13 +19,17 @@ export function inspectUnknown(api,id) {
 
 export function checkHistory(t) {
   try {
-    const entries=readFileSync(t.session.file,"utf8").split(/\r?\n/).filter(x=>x.trim()).map(JSON.parse);
+    const contents=readFileSync(t.session.file,"utf8");
+    const entries=contents.split(/\r?\n/).filter(x=>x.trim()).map(JSON.parse);
     if(entries[0]?.type==="title") entries.shift();
     const header=entries.shift();
     must(!entries.some(e=>e.type==="session"),"重复会话头");
     must(header.type==="session" && header.id===t.session.id && header.cwd &&
       identity(directory(header.cwd))===t.dirIdentity,"会话头与绑定不符");
-    must(entries.some(e=>e.type==="message" && e.message?.role),"没有可恢复的对话");
+    if(!entries.some(e=>e.type==="message" && e.message?.role)) {
+      const last=t.assignments?.findLast(a=>a.session?.id===t.session.id);
+      must(last?.status==="exited" && last.emptyDigest===digest(contents),"没有可恢复的对话");
+    }
     return entries;
   } catch {
     throw Error("原会话缺失、损坏或身份不符，保留原记录。请用 handoff.preview "+t.id+" 核对接续");

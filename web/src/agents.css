@@ -1,0 +1,109 @@
+.brand > svg { color: var(--navy); }
+.primary-nav { gap: clamp(8px,1.7vw,28px); }
+.primary-nav button:hover { color: var(--navy); background: #f0f3f7; }
+
+.agent-page {
+  max-width: 1600px;
+  margin: 0 auto;
+  padding: 26px clamp(18px,2.4vw,38px) 48px;
+  display: grid;
+  grid-template-columns: minmax(0,1fr);
+  gap: 20px;
+}
+.agent-title, .agent-heading, .agent-filters, .agent-actions, .agent-tools {
+  display: flex; align-items: center; gap: 10px; flex-wrap: wrap;
+}
+.agent-title, .agent-heading { justify-content: space-between; }
+.agent-title h1 { font-size: 1.69rem; letter-spacing: -.02em; }
+.agent-page small { font-size: .86rem; color: var(--muted); overflow-wrap: anywhere; }
+.agent-filters select { max-width: 100%; }
+.worker-counts { display: flex; flex-wrap: wrap; gap: 8px; }
+.worker-counts button {
+  display: inline-flex; align-items: baseline; gap: 10px; padding: 6px 12px;
+  color: var(--muted); background: #fff; border: 1px solid var(--border); border-radius: 7px;
+}
+.worker-counts strong { color: var(--navy); font-size: 1.12rem; font-variant-numeric: tabular-nums; }
+.worker-counts button:hover, .worker-counts [aria-pressed="true"] { background: #ecf2fa; border-color: #7995b9; }
+.agent-summary { color: var(--muted); margin-top: -10px; overflow-wrap: anywhere; }
+.agent-summary:empty { display: none; }
+.agent-search { flex: 1 1 250px; position: relative; }
+.agent-search svg { position: absolute; left: 13px; top: 13px; color: var(--muted); pointer-events: none; }
+.agent-search input { width: 100%; padding-left: 40px; }
+.agent-layout { display: grid; grid-template-columns: clamp(300px,28%,405px) minmax(0,1fr); align-items: start; gap: 20px; }
+.agent-panel { min-width: 0; border: 1px solid var(--border); background: var(--surface); border-radius: 12px; }
+.agent-list { overflow: auto; max-height: max(380px,calc(100dvh - 250px)); }
+.agent-list h2, .dispatch-history summary { font-size: 1rem; font-weight: 690; padding: 15px 19px; }
+.agent-list h2 { background: #f4f3f1; position: sticky; top: 0; }
+.agent-list h2 span, .dispatch-history summary span { margin-left: 6px; font-weight: 500; color: var(--muted); }
+.agent-list > p { padding: 18px; }
+.agent-list > button {
+  display: grid; width: 100%; text-align: left;
+  grid-template-columns: minmax(0,1fr) auto; gap: 4px 8px; align-items: baseline;
+  padding: 15px 18px; background: transparent; border: 0; border-top: 1px solid var(--subtle);
+}
+.agent-list > button:hover { background: #f7f8fa; }
+.agent-list > button:focus-visible { outline-offset: -4px; }
+.agent-list > button[aria-current] { background: #ecf2fa; box-shadow: inset 3px 0 var(--navy); }
+.agent-row-title { overflow-wrap: anywhere; font-weight: 680; }
+.agent-row-title svg, .agent-tools [aria-pressed="true"] svg { fill: #b57512; color: #925b07; margin-right: 4px; }
+.agent-list small { grid-column: 1 / -1; }
+.badge.presence { align-items: center; gap: 6px; font-weight: 570; white-space: nowrap; font-size: .83rem; }
+.presence::before { content: ""; background: currentColor; border-radius: 50%; width: 6px; height: 6px; }
+.agent-focus, .agent-detail, .agent-history, .agent-tickets { display: grid; grid-template-columns: minmax(0,1fr); gap: 17px; }
+.agent-detail { padding: clamp(16px,2vw,28px); }
+.agent-heading { align-items: start; }
+.agent-heading > div { min-width: 0; }
+.agent-heading h2 { margin-top: 4px; font-size: 1.5rem; overflow-wrap: anywhere; }
+.agent-detail .live-terminal { padding: 0; border: 0; }
+.agent-hint { color: var(--muted); font-size: .95rem; overflow-wrap: anywhere; }
+.agent-hint code { color: var(--navy); background: #ecf2fa; padding: 2px 5px; border-radius: 3px; }
+.agent-tools { gap: 15px; }
+.agent-tools .text-button { gap: 4px; text-decoration: none; font-size: .94rem; padding: 4px 0; }
+.agent-tickets { border-top: 1px solid var(--subtle); padding-top: 17px; gap: 7px; }
+.agent-tickets h3 { font-size: 1.05rem; }
+.agent-tickets button {
+  display: flex; align-items: baseline; gap: 10px; padding: 9px 11px;
+  border: 0; border-radius: 6px; background: #f5f6f8; text-align: left;
+}
+.agent-tickets button:hover { background: #e7eef8; }
+.agent-tickets button strong { color: var(--navy); }
+.agent-tickets button span { flex: 1; overflow-wrap: anywhere; }
+.agent-log { display: grid; grid-template-columns: minmax(0,1fr); gap: 15px; margin: 0; list-style: none; padding: 0; }
+.agent-log li { overflow-wrap: anywhere; }
+.agent-log li + li { padding-top: 14px; border-top: 1px solid var(--subtle); }
+.agent-log li > strong { display: block; margin-bottom: 6px; color: var(--navy); }
+.agent-empty { display: grid; justify-items: center; text-align: center; padding: 62px 22px; gap: 12px; }
+.agent-empty svg { color: var(--navy); }
+.agent-empty h2 { font-size: 1.25rem; }
+.agent-empty p { color: var(--muted); }
+.dispatch-history summary { cursor: pointer; }
+.dispatch-history article, .dispatch-history > p { padding: 14px 19px; border-top: 1px solid var(--subtle); overflow-wrap: anywhere; }
+.dispatch-history article > p { margin-block: 6px; white-space: pre-wrap; }
+
+@media (max-width: 950px) {
+  .primary-nav { gap: 5px; }
+  .primary-nav button { font-size: 1rem; padding-inline: 5px; }
+  .topbar { gap: 15px; }
+  .agent-layout { grid-template-columns: 260px minmax(0,1fr); gap: 12px; }
+}
+@media (max-width: 780px) {
+  .topbar { display: grid; grid-template-columns: minmax(0,1fr) auto; gap: 4px 8px; padding-top: 12px; }
+  .primary-nav { grid-column: 1 / -1; grid-row: 2; justify-content: space-between; }
+  .primary-nav button { min-height: 46px; }
+  .top-actions { grid-row: 1; grid-column: 2; }
+  .agent-page { padding: 20px 13px; gap: 15px; }
+  .agent-layout { grid-template-columns: minmax(0,1fr); }
+  .agent-list { max-height: 260px; }
+  .agent-list > button { padding: 12px 15px; }
+  .agent-list h2 { padding: 10px 15px; }
+  .agent-filters { gap: 8px; }
+  .agent-search { flex-basis: 100%; }
+  .agent-filters select { flex: 1 1 110px; padding-inline: 6px; }
+  .agent-history .detail-tabs { gap: 5px; }
+  .agent-history .detail-tabs button { font-size: .92rem; }
+}
+@media (max-width: 430px) {
+  .primary-nav { gap: 0; }
+  .primary-nav button { font-size: .87rem; padding-inline: 3px; }
+  .agent-detail { padding: 13px; }
+}

@@ -1,3 +1,4 @@
+import {bindRouter,pulseRouter,routerOperation} from "./src/routers.mjs";
 import {openStore} from "./src/store.mjs";
 import {parse,format,help,panelLines} from "./src/commands.mjs";
 import {directory,requireThat as must,text as requiredText} from "./src/common.mjs";
@@ -35,6 +36,8 @@ export default function superAgent(pi) {
   const worker=process.env.OSA_ROLE==="worker", ticket=process.env.OSA_TICKET;
   const dedicatedRouter=process.env.OSA_ROLE==="router", runtime=process.env.OSA_DISPATCH_RUNTIME;
   const webRequest=dedicatedRouter && process.env.OSA_WEB_REQUEST_ID;
+  const managed=dedicatedRouter && !webRequest && process.env.OSA_ROUTER_ID;
+  let routerProject="",closing=false;
   const routeActor={kind:"local",actor:"router",source:"model",
     ...(webRequest?{web:{requestId:webRequest,token:process.env.OSA_WEB_REQUEST_TOKEN}}:{})};
   let router=process.env.OSA_ROLE==="router", store, timer, bound, last="", dispatching=false, candidate=false;
@@ -49,6 +52,9 @@ export default function superAgent(pi) {
   const operator=ctx=>({kind:"local",actor:"operator",source:worker?"worker-terminal":"router-terminal",
     sid:sid(ctx),binding:worker?actor(ctx):undefined});
   const say=content=>pi.sendMessage({customType:"osa",content,display:true},{triggerTurn:false});
+  function route(ctx,op,p={},a=routeActor) {
+    return managed ? routerOperation(state(),managed,actor(ctx),op,p,a) : state().run(op,p,a);
+  }
   function beginDelegation(ctx,{requestId,project,request}) {
     must(ctx.isIdle() && !delegation,"请等当前 Router 回合结束");
     delegation={sid:sid(ctx),requestId,project,request};
@@ -69,7 +75,19 @@ export default function superAgent(pi) {
       return;
     }
     try {
-      const rows=worker ? [own(ctx,"pulse")] : state().run("list");
+      if(managed && pulseRouter(state(),managed,actor(ctx),!ctx.isIdle() || !!delegation,
+        [ctx.model?.provider,ctx.model?.id].filter(Boolean).join("/"))==="stopping") {
+        if(ctx.isIdle() && !closing) {closing=true;ctx.shutdown();}
+        return;
+      }
+      const rows=worker ? [own(ctx,"pulse",{
+        busy:!ctx.isIdle(),model:[ctx.model?.provider,ctx.model?.id].filter(Boolean).join("/"),
+      })] : route(ctx,"list");
+      if(worker && rows[0].exitRequested && ctx.isIdle()) {
+        // RPC shutdown is acknowledged by the launcher closing its input pipe.
+        if(process.env.OSA_BACKGROUND!=="1") ctx.shutdown();
+        return;
+      }
       for(const t of rows) {
         const old=seen.get(t.id),mode=t.effective.notify;
         const blocked=["waiting","check","paused"].includes(t.phase);
@@ -82,7 +100,7 @@ export default function superAgent(pi) {
         if(worker && old && !ctx.isIdle() && (old.revision!==t.revision || (changed && t.phase==="paused" && !t.block))) ctx.abort();
         seen.set(t.id,{phase:t.phase,reason:t.reason,question:t.question?.id,checkpoint:t.checkpoint,revision:t.revision});
       }
-      const label=(worker?"Worker "+ticket:"Router")+" · "+rows.length+" 张";
+      const label=(worker?"Worker "+ticket:managed?"Router "+managed:"Router")+" · "+rows.length+" 张";
       const lines=[label,...panelLines(rows)];
       const key=JSON.stringify(lines);
       if(last!==key) {
@@ -122,6 +140,10 @@ export default function superAgent(pi) {
   function start(ctx) {
     if(!main(ctx) || webRequest) return;
     timer?.();last="";
+    if(managed && !bound) {
+      routerProject=bindRouter(state(),managed,actor(ctx));
+      bound=sid(ctx);
+    }
     if(worker && !bound) {
       const a=actor(ctx);
       const result=state().run("bind",{id:ticket},{...a,kind:"launch-child"});
@@ -147,11 +169,12 @@ export default function superAgent(pi) {
       await pi.setActiveTools(pi.getActiveTools().filter(name=>["read","yield"].includes(name)));
       return;
     }
+    if(managed || (worker && process.env.OSA_HOSTED==="1")) await ctx.sessionManager.ensureOnDisk();
     start(ctx);
   });
   pi.on("session_before_switch",(_,ctx)=>{
-    if(worker && main(ctx)) {
-      ctx.ui.notify("此终端绑定 "+ticket+"。请退出后在独立终端打开其他会话。","warning");
+    if((worker || managed) && main(ctx)) {
+      ctx.ui.notify("此终端绑定 "+(managed||ticket)+"。请退出后在独立终端打开其他会话。","warning");
       return {cancel:true};
     }
   });
@@ -167,7 +190,15 @@ export default function superAgent(pi) {
     }
     start(ctx);
   });
-  pi.on("session_shutdown",()=>{timer?.();store?.close();store=undefined;});
+  pi.on("session_shutdown",(_,ctx)=>{
+    timer?.();
+    try {
+      if(worker && bound && main(ctx) && !candidate && process.env.OSA_HOSTED==="1" &&
+        !ctx.sessionManager.getEntries().some(entry=>entry.type==="message"))
+        own(ctx,"emptyAtShutdown");
+    } catch { /* Missing proof keeps the ordinary history checks in force. */ }
+    finally {store?.close();store=undefined;}
+  });
   pi.on("before_agent_start",(event,ctx)=>{
     if(candidate) return {systemPrompt:"Receive the handoff as historical context only. No tools. Acknowledge receipt in one sentence."};
     if(process.env.OSA_ROLE && main(ctx) && (worker || router)) {
@@ -181,7 +212,7 @@ export default function superAgent(pi) {
           attachments:t.attachments.map(({id,name})=>({id,name}))};
       } else {
         guidance={personalDefault:state().run("policy.show").values.askGuidance,
-          projects:state().run("projects",{},routeActor).filter(p=>!webRequest || p.name===delegation?.project)
+          projects:route(ctx,"projects").filter(p=>!webRequest || p.name===delegation?.project)
             .map(p=>({project:p.name,askGuidance:p.policy.askGuidance,split:p.policy.split})),
           instruction:"For existing tickets, inspect show for the ticket-specific current preference. Never transfer exceptions across projects."};
       }
@@ -215,7 +246,7 @@ export default function superAgent(pi) {
       try {own(ctx,"turnEnd");} catch(e) {ctx.ui.notify(e.message,"warning");}
     }
   });
-  const blockedShell=()=>worker ? {result:{output:"工单终端不执行直接脚本",exitCode:1,
+  const blockedShell=()=>worker || managed ? {result:{output:"工单终端不执行直接脚本",exitCode:1,
     cancelled:false,truncated:false,totalLines:1,outputLines:1,totalBytes:0,outputBytes:0}} : undefined;
   pi.on("user_bash",blockedShell);
   pi.on("user_python",blockedShell);
@@ -260,6 +291,10 @@ export default function superAgent(pi) {
     } catch(e) {return {block:true,reason:e.message};}
   });
   pi.on("input",(event,ctx)=>{
+    if(managed && (sid(ctx)!==bound || /^\s*[!%]/.test(event.text)) && event.text!=="/quit") {
+      ctx.ui.notify("Router 仅负责协调和派工","warning");
+      return {handled:true};
+    }
     if(worker && (candidate || !main(ctx)||sid(ctx)!==bound || /^\s*[!%]/.test(event.text)) && event.text!=="/quit") {
       ctx.ui.notify("Worker 未绑定或不允许直接执行命令","warning");
       return {handled:true};
@@ -282,7 +317,8 @@ export default function superAgent(pi) {
     pi.registerTool({
       name:worker?"osa_work":"osa_route",label:worker?"工单执行":"工单协调",
       description:worker?"ask: recommendation, alternatives, impact, one question, paused work. progress: checkpoint. block: failed attempts and missing prerequisite. unblock: evidence after a clue. write: JSON string {path,content}. check: configured validation name. attachment: ticket attachment ID. reference: absolute path for an approved reference directory or UTF-8 file. report: JSON string {summary,checks,files,addressed}. show: empty text.":
-        "list: empty text. show: ticket ID. projects: empty text. delegate: JSON string {goals:[...]} for the current /osa run <project> <request>. Each goal is an independent result within the request. The host applies actual project permissions. create: JSON string {project,goal} creates a single unqueued ticket.",
+        "list: empty text. show: ticket ID. projects: empty text. delegate: JSON string {goals:[...]} for the current /osa run <project> <request>. Each goal is an independent result within the request. The host applies actual project permissions."+
+        (managed?"":" create: JSON string {project,goal} creates a single unqueued ticket."),
       parameters:type({action:"string",text:"string"}),loadMode:"essential",approval:"write",
       async execute(_id,{action,text},_signal,_update,ctx) {
         must(main(ctx),"只允许绑定的顶层会话");
@@ -313,7 +349,7 @@ export default function superAgent(pi) {
           if(receipt) return reply(receipt);
           const plan=JSON.parse(text);
           must(plan && Object.keys(plan).length===1 && Array.isArray(plan.goals),"请提交 JSON {goals:[目标,...]}");
-          const result=state().run("delegate",{requestId,project,request,goals:plan.goals},routeActor);
+          const result=route(ctx,"delegate",{requestId,project,request,goals:plan.goals},routeActor);
           delegation.receipt=result;
           if(webRequest) return reply(result);
           try {
@@ -324,7 +360,7 @@ export default function superAgent(pi) {
           return reply(result);
         }
         if(action==="create") {
-          must(!webRequest && !delegation,"当前请求请统一使用 delegate 派工");
+          must(!managed && !webRequest && !delegation,"当前请求请统一使用 delegate 派工");
           const {project,goal}=JSON.parse(text);
           return reply(state().run("create",{project,goal},routeActor));
         }
@@ -341,7 +377,7 @@ export default function superAgent(pi) {
           must(item,"本项目找不到该工单");
           return reply(item);
         }
-        return reply(state().run(action,{id:text.trim()},routeActor));
+        return reply(route(ctx,action,{id:text.trim()}));
       },
     });
   }
@@ -363,7 +399,8 @@ export default function superAgent(pi) {
         if(op==="delegate") {
           must(dedicatedRouter && runtime,"请从 osa router 启动专用 Router 后交办");
           const project=requiredText(p.project,"项目名",80), request=requiredText(p.request,"调研请求");
-          must(state().run("projects").some(item=>item.name===project),"请先登记项目 "+project);
+          must(!routerProject || routerProject===project,"该 Router 不管理此项目");
+          must(route(ctx,"projects").some(item=>item.name===project),"请先登记项目 "+project);
           if(asksToWait(request)) throw Error("请求含等待条件，请在明确可以开工后再交办");
           beginDelegation(ctx,{requestId:randomUUID(),project,request});
           return;
@@ -373,7 +410,7 @@ export default function superAgent(pi) {
             && p.id===ticket,"请在 Router 管理工单，Worker 只处理本单");
           own(ctx,"show");
         }
-        const value=state().run(op==="open"?"show":op,p,operator(ctx));
+        const value=route(ctx,op==="open"?"show":op,p,operator(ctx));
         if(op==="open" && dedicatedRouter && runtime && value.delegation &&
           value.presence==="offline" && value.historyFilePresent && process.platform==="win32") {
           await openWorkerTerminal({id:value.id,entry:process.env.OSA_ENTRY,home:state().home,executable:runtime});

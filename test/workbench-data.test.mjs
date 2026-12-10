@@ -56,7 +56,7 @@ test("history and session pages are stable when newer entries arrive and redact 
   withStore(({store,create,launch})=>{
     const id=create("investigate");
     const worker=launch(id);
-    let transcript=JSON.stringify({type:"session",cwd:worker.cwd})+"\n";
+    let transcript=JSON.stringify({type:"session",id:worker.sid,cwd:worker.cwd})+"\n";
     transcript+=message("user","OSA_WORK {INTERNAL_WORK}");
     transcript+=message("user","OSA_HANDOFF {INTERNAL_HANDOFF}");
     transcript+=message("user","INTERNAL_AGENT_MATERIAL",{attribution:"agent"});

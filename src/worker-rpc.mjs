@@ -2,7 +2,7 @@ import {createInterface} from "node:readline";
 
 // The extension owns delivery, authority and the report. The RPC transport
 // stays open until the final OMP turn and any queued ticket input have settled.
-export function waitForWorker(child, lookup) {
+export function waitForWorker(child, lookup,exitRequested=()=>false) {
   return new Promise((resolve, reject) => {
     let active = false, bound = false, ended = false, failed;
     let shutdown;
@@ -29,7 +29,7 @@ export function waitForWorker(child, lookup) {
         }
         const awaitingWork = ticket.phase === "working" &&
           ticket.pending.some(job => ["queued", "running"].includes(job.state));
-        if (!active && bound && !awaitingWork) stop();
+        if (!active && bound && (!awaitingWork || exitRequested())) stop();
       } catch (error) {
         stop(error);
       }

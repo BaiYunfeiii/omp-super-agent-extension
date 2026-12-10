@@ -96,7 +96,7 @@ export default function TicketTerminal({path,onClose}) {
       </div>
     </div>
     <p role="status">{status.connected ?
-      <><strong>{status.writer?"可输入":"只读"}</strong> · {status.writer?"断开后 Worker 继续运行。输入 /quit 可退出 OMP。":"请先在其他窗口释放输入权，再申请。"}</> :
+      <><strong>{status.writer?"可输入":"只读"}</strong> · {status.writer?"断开后会话继续运行。输入 /quit 可退出 OMP。":"请先在其他窗口释放输入权，再申请。"}</> :
       status.message || "正在连接原会话…"}</p>
     <div className="terminal-viewport" ref={panel}
       onKeyDown={event=>{if(event.key==="Escape") event.preventDefault();}}/>
