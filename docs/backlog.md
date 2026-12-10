@@ -34,6 +34,7 @@
 
 | 编号 | 优先级 | 交付 | 验收与证据 |
 | --- | --- | --- | --- |
+| B025 | 待定 | 主干 · 自动派工统一使用独立 PTY | [执行中接入验收](../test/workbench-browser.mjs)覆盖双端输入交接、强杀工作台与调度器、离线推进、补派和原进程重连。[升级说明](workbench.md#自动派工时接入终端) |
 | B024 | 待定 | 主干 · 默认主 Router | [浏览器](../test/workbench-browser.mjs)验证网页和 CLI 共享主会话。[收件验收](../test/http-inbox-live.mjs)验证来源选路、独立模型输入、直接答复及离线唤醒。[迁移说明](workbench.md#本机-http-收件) |
 | B020 | 待定 | 主干 · Agent 工作台统一会话管理 | [界面验收](../test/agent-pages-browser.mjs)覆盖搜索、命名、收藏、归档、历史和移动布局 |
 | B021 | 待定 | 主干 · 持久交互 Router | [浏览器验收](../test/workbench-browser.mjs)覆盖断线接回、恢复历史和关联派工 |

@@ -4,6 +4,8 @@
 
 ## 启动本机 Web 工作台
 
+新版调度器自动启动的 Worker 从第一轮就有独立终端。执行中点「打开网页终端」或运行 `osa worker T1` 即可接入。升级前已运行的 RPC 无法接回画面，请让旧任务和旧调度器自然退出。见[接入与升级说明](docs/workbench.md#自动派工时接入终端)。
+
 先按[运行环境](docs/runtime.md)准备 Bun 和 OMP，再在本仓库安装和构建前端。用 PowerShell 7 启动，沿用已有的本机模型与工单库。
 
 ```powershell
