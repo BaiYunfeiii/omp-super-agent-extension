@@ -56,6 +56,27 @@
 
 工单操作生效后自动移列。首版在工单详情中答复、继续和验收。
 
+### 报告校验和草稿恢复
+
+Worker 用 `osa_work` 的 `report` 操作交付。工具参数 `text` 是一段 JSON 文本。下面是它解码后的示例。
+
+```json
+{
+  "summary": "完整结论、依据及限制",
+  "checks": "已核对源代码与文档。未运行构建，未验证真实用户场景。",
+  "files": [],
+  "addressed": []
+}
+```
+
+`summary`、`checks` 各为不超过 16000 字符的非空字符串。已验证和未验证的内容合写在 `checks` 中。`files` 是成果相对路径数组，`addressed` 列出已回应的全部待处理反馈 ID。请按实际结果填写。提交失败不会产生交付版本。修正格式时可以保留原文件，正式提交和验收仍会核对成果证据。
+
+同一 Worker 领取的同一个动作最多允许三次失败，手动对话按本轮计数。不同错误和中途查看工单、登记进度不会重置计数。前两次可按提示改正，第三次失败后中止模型回合。工单详情展示最近一组失败的原始输入，包含无效 JSON，可展开并复制。草稿保存在本机工单库，请按会话内容保护。旧版失败记录仍在原 OMP 历史里，不自动导入。
+
+1. 先保存最完整的草稿，核对原文件和验证结果。若有未决动作，运行 `osa inspect T1` 查看编号及证据。确认 Worker 退出后，按[恢复流程](releases/m3/README.md)逐项核对。仍需处理的反馈会保留。没有执行动作的手动对话通常进入暂停。
+2. 长报告可以整理成上面的 JSON 文件，用 `osa attach T1 绝对路径` 保存到本单。请 Worker 核对后将 `report` 的 `text` 设为 `{"fromAttachment":"本单附件编号"}`，由程序读取完整报告。该引用只能单独使用，不能绕过阻塞、反馈、目录和成果检查。
+3. 如有技术阻塞，先用匹配编号的 `osa clue T1 B编号 新线索` 提供字段说明和附件编号，由 Worker 复评。若只是已核对的暂停，按工单状态明确继续。补交后核对版本和正文，再决定是否验收。
+
 ### 统一设置
 
 顶部「设置」下有「项目」和「个人」。选择项目后，在「项目权限」查看和修改写入范围、只读资料目录及具名验证命令。同一项目的工作目录与派工规则使用相邻页面，个人通知放在「个人」。
@@ -139,6 +160,8 @@ flowchart LR
 
 ### Agent 工作台验收
 
+**B014 报告恢复，2026-12-11。** Windows 上前端构建成功，30 个文件的 158 项测试及四个独立验收脚本通过。[真实 PTY 和脚本模型](../test/report-retry-live.mjs)验证连续三次错误后没有第四次模型调用，穿插查询、改换错误格式仍按同一动作计数，第三次改正可生成唯一 V1。[交付测试](../test/delivery.test.mjs)覆盖已写成果、版本摘要、附件引用、旧占用和撤权。[验证命令测试](../test/validation-command.test.mjs)核对延迟退出不会丢掉排队反馈。Chrome 验证草稿复制、剪贴板受限时的手动复制和有效交付优先显示。
+
 **B025 自动派工。** Windows 上使用隔离工单库、真实 Chrome、OMP 19.2.1 和本机脚本模型。启用目录联接检查后，30 个文件的 151 项测试通过。下列三个独立验收脚本也均通过。
 
 - [浏览器验收](../test/workbench-browser.mjs)让模型暂缓回答，在首轮执行中接入网页和本机，验证只读端不能抢写，交接后在网页看到本机键入的草稿。只强杀测试创建的 Gateway 和调度器，核对离线进展、恢复调度后第二单启动、原 Worker 的 PID、会话 ID、画面和启动次数，交付后继续追问。曾因 ConPTY 增量重绘未捕获状态文字而超时，交接改由实际编辑回显验证。
@@ -177,4 +200,5 @@ $env:OSA_TEST_LINKS = '1'
 & .\.runtime\node_modules\bun\bin\bun.exe test/agent-pages-browser.mjs
 & .\.runtime\node_modules\bun\bin\bun.exe test/workbench-browser.mjs
 & .\.runtime\node_modules\bun\bin\bun.exe test/http-inbox-live.mjs
+& .\.runtime\node_modules\bun\bin\bun.exe test/report-retry-live.mjs
 ```
