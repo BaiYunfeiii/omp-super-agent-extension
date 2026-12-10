@@ -1,15 +1,39 @@
-# 本机 Web 工单工作台
+# Agent 工作台
 
-**B009 工作台与 B019 Gateway。** 一次启动 `osa web` 即可使用看板、设置、网页终端和可选的 HTTP 收件。[启动与使用](usage.md#本机-web-工作台)
+**Super Agent 是协作理念。** 你可以持续和 Router 讨论，由多个 Worker 分别推进工单，也能随时进入任一受管会话。运行一次 `osa web` 即可使用工作台。[启动与使用](usage.md#本机-web-工作台)
 
-## 第一版界面
+## 工作台入口
 
 | 区域 | 用户可以做什么 |
 | --- | --- |
 | 交办 | 选项目，在同一个文本框写目标和验收条件。提交后显示 Router 受理状态和工单号。拆单时在原请求下显示各自目标。 |
 | 工单看板 | 按项目筛选四列 Kanban。卡片显示工单号、最新进度和下一步，点击打开详情。 |
+| Router | 新建长期协调会话，选择一个项目或全部项目。回到页面时优先选中上次使用的 Router。查看关联工单和快速派工记录。 |
+| Worker | 按状态和项目查看执行者、队列、模型、权限及运行记录。启动、接入、退出、重启或核对占用。通过「处理工单」答复、暂停、放行或验收。 |
+| 会话管理 | 搜索名称、编号、会话 ID 和关联工单，查看历史对话和历次运行。收藏方便找回。改名只改显示名称，归档只影响列表。 |
 | 工单详情 | 查看反馈、报告、验证结果和附件。可答复、补充反馈、继续执行或验收。「打开网页终端」托管原会话，「打开原生 OMP」在本机窗口接入或恢复。 |
 | 设置 | 从顶部菜单进入。项目设置集中管理权限、工作目录和派工规则，个人设置管理通知。 |
+
+### 两种派工方式
+
+目标明确时用「新建并派工」。独立进程按请求启动一次性 RPC Router，工作台退出后已领取的请求仍可完成。快速派工记录可查原文、状态、工单号和最近一次进程信息，没有可续聊的持久终端。
+
+需要先讨论时进入「Router」，新建或选择已有会话，打开网页终端。普通输入用于讨论，确定后输入 `/osa run 项目名 任务内容` 明确派工。固定项目的 Router 只能通过 OSA 操作访问该项目。关联工单可跳转到详情，Worker 页面也能返回来源 Router。退出 Router 不会停止已派出的 Worker。
+
+本机可用 `osa router R1` 或 `osa worker T1` 接入已托管的终端。无参数 `osa router` 仍启动独立窗口。统一列表覆盖工作台创建的 Router 和工单 Worker，普通 OMP 会话及独立 Router 不自动导入。
+
+### 进程与工单操作
+
+| 操作 | 效果 |
+| --- | --- |
+| 启动 Worker | 在独立宿主中打开 OMP，可用于尚无历史的工单。待办由 Worker 领取，未派工时仍需在工单中开始执行。 |
+| 断开终端 | 只关闭当前连接，保留正在运行的进程。 |
+| 退出进程 | 请求当前空闲实例正常退出，保留工单和对话。忙碌或仍有排队工作时，先等待或暂停。 |
+| 重新启动 | 原实例正常退出后按原会话 ID 启动托管终端。运行标识会变化。旧页面不能退出新实例。 |
+| 暂停或停止工单 | 按工单规则中断执行。暂停后需明确放行。停止后继续工作需重开。 |
+| 核对并释放占用 | 记录核对依据，检查原进程已退出及会话租约已释放。结果不明的动作仍需单独核对。 |
+
+升级前的运行记录可能没有完整 PID、模式或结束时间。没有新版控制心跳的进程需在原窗口退出。正在执行的 RPC 无法直接切换成网页终端。列表显示的会话在线状态与工单阶段分开，例如已验收的工单也可以有在线终端。
 
 ### 工单看板
 
@@ -35,7 +59,7 @@
 ```mermaid
 flowchart LR
     UI[浏览器交办和工单页] --> Web[本机 Web 进程]
-    Web --> Router[OMP Router]
+    Web --> Router[独立快速派工进程与 RPC Router]
     Router --> Store[OSA 工单操作与 SQLite]
     Web --> Store
     Adapter[本机适配器] -->|POST /inbox| Web
@@ -43,6 +67,9 @@ flowchart LR
     Web <-->|鉴权管道| Host[独立 PTY 宿主]
     CLI[本机终端] <--> Host
     Host <--> TUI[原生 OMP Worker]
+    Host <--> Interactive[交互 Router]
+    Interactive --> Store
+    Interactive --> Session
     TUI --> Store
     TUI --> Session
     Worker --> Store
@@ -91,7 +118,16 @@ flowchart LR
 3. 网页终端执行耗时任务时强杀工作台，检查离线进展、原 PID、会话 ID、画面和后续输入，再与本机交接控制权。
 4. 从顶部设置选择项目并调整项目权限。回到详情可核对本单有效权限，确认授权的 PoC 能跑、收紧后下一次操作被拒绝，待核对状态仍可见。
 
-### Gateway 验收记录
+### Agent 工作台验收
+
+2026-12-10 主干 B020–B023 在 Windows x64 上完成前端构建，29 个测试文件共 138 项通过，另运行三个独立验收脚本。使用真实 Chrome、OMP 19.2.1、Bun 1.4.4、临时工单库和本机脚本模型。未连接个人模型账号或外部业务平台。
+
+- [界面验收](../test/agent-pages-browser.mjs)覆盖导航、最近 Router、搜索、收藏、归档、分页、工单跳转和窄屏布局。
+- [交互验收](../test/workbench-browser.mjs)覆盖空 Router 重启、强杀工作台后继续对话和派工、退出 Router 后 Worker 独立交付。[Router 测试](../test/routers.test.mjs)核对项目范围、旧实例和异常释放。
+- [Worker 验收](../test/http-inbox-live.mjs)覆盖首次启动、空对话恢复、同会话重启和旧页面控制拒绝。仅在正常退出且空历史可核实时允许恢复尚无消息的 Worker。文件丢失或变化仍需核对。
+- [快速派工测试](../test/web-dispatch.test.mjs)在拆单期间强杀两次工作台，验证原进程继续、回执去重和后台唤醒。
+
+### Gateway 首轮验收记录
 
 2026-12-10 在 Windows x64、Node 22.20.0、Bun 1.4.4 和 OMP 19.2.1 上验证。前端构建成功，启用目录联接检查后 27 个文件的 131 项测试全部通过。以下两项真实 OMP 验收另行运行，使用临时项目和本机脚本模型，未接入真实外部消息平台。
 
@@ -109,6 +145,7 @@ npm.cmd run web:build
 # Windows 若允许在临时目录创建目录联接，可启用额外的越界路径检查
 $env:OSA_TEST_LINKS = '1'
 & .\.runtime\node_modules\bun\bin\bun.exe test ./test
+& .\.runtime\node_modules\bun\bin\bun.exe test/agent-pages-browser.mjs
 & .\.runtime\node_modules\bun\bin\bun.exe test/workbench-browser.mjs
 & .\.runtime\node_modules\bun\bin\bun.exe test/http-inbox-live.mjs
 ```

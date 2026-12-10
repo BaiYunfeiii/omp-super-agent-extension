@@ -1,4 +1,6 @@
-# OMP Super Agent Extension
+# Agent 工作台
+
+**Super Agent 是工作台的协作理念。** 你和 Router 讨论目标，由多个 Worker 分别推进工单。随时可以进入具体会话，查看依据、补充要求和验收结果。底层使用 OMP，保留 `osa` 命令、原有工单库和会话历史。
 
 ## 启动本机 Web 工作台
 
@@ -12,7 +14,7 @@ npm.cmd run web:build
 
 页面打开后可在 Kanban 看板上派工并查看进度。项目权限、工作目录和派工规则集中在「设置」。点开有历史的工单，选「打开网页终端」即可接续 OMP。关闭页面或重启工作台后，独立宿主继续运行。重新登录并打开同一工单即可接回。参见[使用说明](docs/usage.md#本机-web-工作台)和[可选 HTTP 收件](docs/workbench.md#本机-http-收件)。
 
-用原生 OMP 终端协调多张长期工单。Router 统一查看任务，每个 Worker 独立对话和恢复。你可以直接给 Worker 答复、要求返工并验收指定版本。
+需要长期协调时，到「Router」新建一个会话，例如「项目协调」。只想直接交办时用「新建并派工」。到「Worker」管理运行中的执行者，到「会话管理」搜索、收藏或恢复历史对话。参见[工作台指南](docs/workbench.md)。
 
 **本地 MVP 0.5.0 · 等待用户验收。** 适用于 Windows x64 上的可信本机环境。验证基线为 OMP 19.2.1。未发布到包注册表。
 
@@ -78,7 +80,7 @@ Router 沿用当前用户的 OMP 配置。使用模型前请确保 OMP 已配置
 
 当前主干可用 `/osa run my-project 调研请求` 建单并交办。Router 按需拆单，后台 Worker 可在关闭 Router 后继续。工单交付后，桌面提醒可打开原生会话供你追问。参见[自动派工](docs/usage.md#自动派工调研)和 [B017 验收](docs/backlog.md#已完成)。
 
-可信项目可配置 [Worker 权限和 PoC 验证命令](docs/usage.md#项目权限和-poc)。[本机 Web 工单工作台](docs/workbench.md)记录了从浏览器派工、查看与继续会话的设计。
+可信项目可配置 [Worker 权限和 PoC 验证命令](docs/usage.md#项目权限和-poc)。[Agent 工作台](docs/workbench.md)记录了从浏览器派工、查看与继续会话的设计。
 
 ## 迭代验收
 
