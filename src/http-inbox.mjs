@@ -40,10 +40,30 @@ function receive(store,event) {
   return {receipt,action:job.action};
 }
 
-export function httpInbox({store,wake=startDispatcher}) {
-  const file=join(store.home,"http-inbox.json");
+// Both the trusted CLI and the authenticated HTTP adapter use the same
+// post-commit wake logic. Router activation belongs to their respective hosts.
+export function listenerReceiver({store,wake=startDispatcher}) {
   const ingest=store.db.transaction(event=>receive(store,event)).immediate;
   const waking=new Map();
+  return async event=>{
+    const {receipt,action}=ingest(event);
+    if(!action) return receipt;
+    try {
+      if(!waking.has(action)) waking.set(action,Promise.resolve().then(()=>wake(process.execPath,store.home))
+        .finally(()=>waking.delete(action)));
+      await waking.get(action);
+      store.db.query(`UPDATE actions SET detail=json_remove(detail,'$.httpRetry')
+        WHERE action=? AND json_extract(detail,'$.httpRetry')=?`).run(action,receipt.receiptId);
+      return receipt;
+    } catch {
+      return {...receipt,warning:"收件已提交，未确认派工启动。请用原事件编号重试或运行 osa dispatch"};
+    }
+  };
+}
+
+export function httpInbox({store,wake=startDispatcher}) {
+  const file=join(store.home,"http-inbox.json");
+  const ingest=listenerReceiver({store,wake});
   return async c=>{
     c.header("Cache-Control","no-store");
     c.header("X-Content-Type-Options","nosniff");
@@ -64,25 +84,17 @@ export function httpInbox({store,wake=startDispatcher}) {
     let event;
     try {event=JSON.parse(body);} catch {return fail("无效 JSON",400);}
     if(!event || event.source!==source) return fail("来源与凭据不匹配",403);
-    let receipt,action;
-    try {({receipt,action}=ingest(event));}
+    let receipt;
+    try {receipt=await ingest(event);}
     catch(error) {
       if(error.code==="OSA_EVENT_CONFLICT") return fail(error.message,409);
       if(error.code?.startsWith("SQLITE_")) return fail("收件暂不可用，请用原事件编号重试",503);
       return fail("收件失败，请核对连接、空间和事件字段",400);
     }
-    if(receipt.status==="unauthorized") return c.json(receipt,403);
-    if(action) {
-      try {
-        if(!waking.has(action)) waking.set(action,Promise.resolve().then(()=>wake(process.execPath,store.home))
-          .finally(()=>waking.delete(action)));
-        await waking.get(action);
-        store.db.query(`UPDATE actions SET detail=json_remove(detail,'$.httpRetry')
-          WHERE action=? AND json_extract(detail,'$.httpRetry')=?`).run(action,receipt.receiptId);
-      } catch {
-        return c.json({...receipt,warning:"收件已提交，未确认派工启动。请用原事件编号重试或运行 osa dispatch"},503);
-      }
-    }
-    return c.json(receipt);
+    // Local reconciliation notes may quote private Router guidance. Retries
+    // expose the disposition, never the operator's private explanation.
+    const {note,...publicReceipt}=receipt;
+    if(receipt.status==="unauthorized") return c.json(publicReceipt,403);
+    return c.json(publicReceipt,receipt.warning?503:200);
   };
 }

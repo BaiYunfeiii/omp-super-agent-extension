@@ -6,7 +6,7 @@ import {openStore} from "../src/store.mjs";
 
 const parent=realpathSync(tmpdir()),project="music";
 const thread={source:"im",space:"room",thread:"layout"};
-const channel={source:"im",project,spaces:["room"],actors:["me"],send:true};
+const channel={routerId:"direct",source:"im",project,spaces:["room"],actors:["me"],send:true};
 let root,dir,api,id;
 const run=(op,p={})=>api.run(op,{id,...p});
 const listen=(op,p)=>api.run("listener."+op,p);

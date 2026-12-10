@@ -7,6 +7,7 @@ import {fileURLToPath} from "node:url";
 import {requireThat as must} from "./common.mjs";
 import {ownerPresence} from "./store.mjs";
 import {routerSession,routerOwner,lastRouterRun} from "./routers.mjs";
+import {touchRouter} from "./router-queue.mjs";
 
 const host=fileURLToPath(new URL("./pty-host.mjs",import.meta.url));
 const lost="托管终端身份或占用无法确认，请核对原进程。未重启";
@@ -71,7 +72,10 @@ export async function linkTerminal({store,id,entry,signal,receive,closed}) {
       current.sid===r.sid && current.launcher===r.launcher &&
       (id.startsWith("R") ? routerSession(store,id).sid : store.get(id).session?.id)===r.sid;
   };
-  const watch=setInterval(()=>{try {if(!valid()) fail();} catch {fail();}},2000);
+  const watch=setInterval(()=>{try {
+    if(!valid()) fail();
+    else if(ready && r.runId) touchRouter(store,r.runId);
+  } catch {fail();}},2000);
   signal.addEventListener("abort",stop,{once:true});
   socket.once("close",()=>{
     clearTimeout(timer);
@@ -93,6 +97,7 @@ export async function linkTerminal({store,id,entry,signal,receive,closed}) {
         if(!ready) {
           must(frame.type==="snapshot" && frame.proof===proof("host") && frame.pid===r.launcher && valid(),lost);
           clearTimeout(timer);
+          if(r.runId) touchRouter(store,r.runId);
           ready=true;
           delete frame.proof;
         }

@@ -136,7 +136,7 @@ async function exercise() {
     await ordinary.wait("先输入 /osa router");
     await ordinary.quit();
     console.log("PASS ordinary session requires explicit Router opt-in");
-    const router=open("router");
+    const router=open("router","--standalone");
     await router.wait("Router");
     const a=open("worker","T1"), b=open("worker","T2");
     await a.wait("T1 online",()=>show("T1").presence==="online");
@@ -159,7 +159,7 @@ async function exercise() {
     b.send("/osa show T2");
     await b.wait(second.session.id);
     console.log("PASS both Workers answer after Router exits");
-    const next=open("router");
+    const next=open("router","--standalone");
     await next.wait("Router");
     next.send("/osa list");
     await next.wait("alpha");

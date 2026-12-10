@@ -4,6 +4,7 @@ import {createRouter,routers,routerAction,routerMessagePage} from "./routers.mjs
 import {sessionLease} from "./session-lease.mjs";
 import {ensureTerminal,hasTerminal} from "./terminal-client.mjs";
 import {workerMessages} from "./workbench-data.mjs";
+import {mainRouterId,makeMain} from "./main-router.mjs";
 
 // Assignment IDs authorize Worker calls. Only expose a one-way identifier.
 const runId=token=>token ? createHash("sha256").update("run/"+token).digest("hex") : null;
@@ -43,9 +44,10 @@ function origins(list) {
   return result;
 }
 export function sessionList(store) {
+  const main=mainRouterId(store);
   const list=routers(store), byTicket=origins(list);
   const workers=store.run("list").map(t=>worker(store,t,byTicket.get(t.id)));
-  return {sessions:[...list,...workers].map(row=>labels(store,row)),
+  return {mainRouterId:main,sessions:[...list,...workers].map(row=>labels(store,row)),
     projects:store.run("projects").map(({name})=>({name})),
     lastRouterId:store.db.query("SELECT value FROM session_preferences WHERE key='lastRouter'").get()?.value??null};
 }
@@ -88,12 +90,17 @@ function editLabel(store,id,input) {
 
 export async function sessionAction(store,id,input,options) {
   const {action}=input;
-  must(["rename","favorite","archive","start","exit","restart","release"].includes(action),"不支持的会话操作");
+  must(["rename","favorite","archive","makeMain","start","exit","restart","release"].includes(action),"不支持的会话操作");
   const extra={rename:"name",favorite:"value",archive:"value",release:"evidence"}[action];
   fields(input,["action","runId","rev",extra]);
   const row=find(store,id);
+  if(action==="makeMain") return {ok:true,mainRouterId:makeMain(store,id)};
   if(["rename","favorite","archive"].includes(action)) {
-    editLabel(store,id,input);
+    store.db.transaction(()=>{
+      if(row.role==="router" && action==="archive" && input.value)
+        must(mainRouterId(store)!==id,"请先指定另一位主 Router");
+      editLabel(store,id,input);
+    }).immediate();
     return {ok:true};
   }
   must(input.runId===(row.runId??null),"运行实例已变化，请刷新");

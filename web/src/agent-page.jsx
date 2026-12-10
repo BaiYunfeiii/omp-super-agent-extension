@@ -8,13 +8,14 @@ const presence={online:"在线",offline:"离线",starting:"启动中",stopping:"
 const phases={open:"待派工",working:"执行中",waiting:"待答复",review:"待验收",paused:"已暂停",
   check:"待核对",accepted:"已验收",stopped:"已停止"};
 const modes={pty:"网页托管",native:"本机终端",rpc:"后台 RPC"};
-const receipts={queued:"待受理",routing:"正在拆单",dispatched:"已派工",failed:"未完成"};
+const receipts={queued:"排队中",routing:"处理中",dispatched:"已派工",failed:"未完成",clarify:"待澄清",answered:"已答复",check:"待核对"};
 const runStates={...presence,running:"运行中",ended:"已退出",exited:"已退出",failed:"失败",
   released:"已释放",interrupted:"已中断",finished:"已结束",closed:"已关闭",historical:"历史记录"};
 const writes={readonly:"只读",files:"指定文件",worktree:"工单工作区"};
-const labels={rename:"重命名",exit:"退出进程",restart:"重新启动",release:"核对并释放占用"};
-const confirmations={rename:"保存名称",exit:"确认退出",restart:"确认重启",release:"确认释放"};
+const labels={rename:"重命名",exit:"退出进程",restart:"重新启动",release:"核对并释放占用",makeMain:"设为主 Router"};
+const confirmations={rename:"保存名称",exit:"确认退出",restart:"确认重启",release:"确认释放",makeMain:"确认设为主 Router"};
 const descriptions={
+  makeMain:"新的网页交办和跟随主 Router 的外部来源会使用这个会话。已排队的网页请求仍交给原来的 Router。",
   exit:"仅退出当前空闲进程，保留历史和关联工单。已派出的其他 Worker 会继续运行。",
   restart:"等待当前空闲进程退出后，用原会话启动托管终端。启动后请重新打开网页终端。",
   release:"先确认原进程、子任务和其他写入程序均已退出。释放占用不会重做结果不明的动作。",
@@ -52,7 +53,7 @@ function NewRouter({projects,project,onClose,onCreated}) {
       <input id="router-name" name="name" maxLength={80} required placeholder="例如，产品规划"/>
       <label htmlFor="router-project">项目范围</label>
       <select id="router-project" name="project" defaultValue={project}><ProjectOptions projects={projects}/></select>
-      <p className="empty-detail">选择全部项目，可在同一个 Router 中协调多个项目。</p>
+      <p className="empty-detail">日常协调可直接使用主 Router。需要单独保留讨论或限定项目时，再新建会话。</p>
       <Notice error={error}/>
       <footer className="dialog-actions"><button type="button" className="button" disabled={busy} onClick={onClose}>取消</button>
         <button className="button primary" disabled={busy}>创建并打开</button></footer>
@@ -81,17 +82,75 @@ function ConfirmAction({request,busy,error,onClose,onSubmit}) {
   </Dialog>;
 }
 
-function DispatchHistory({items,onTicket}) {
-  return <details className="agent-panel dispatch-history">
-    <summary>快速派工记录 <span>{items.length}</span></summary>
-    {!items.length && <p className="empty-detail">通过「新建并派工」提交的请求会显示在这里。</p>}
+function SourceRoute({item,routers,onChange}) {
+  const [draft,setDraft]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState(null);
+  const current=item.routerId || "",value=draft ?? current;
+  const eligible=routers.filter(r=>(!r.archived || current===r.id) && (!r.project || r.project===item.project));
+  async function save(event) {
+    event.preventDefault();
+    setBusy(true);setError(null);
+    try {
+      await api("/api/router-sources",{body:{source:item.source,routerId:value}});
+      onChange();
+    } catch(e) {setError(e);}
+    finally {setBusy(false);}
+  }
+  return <form className="source-route" onSubmit={save}>
+    <strong>{item.source} · {item.project}</strong>
+    <div className="agent-actions">
+      <select aria-label={item.source+" 的处理方式"} value={value} disabled={busy} onChange={e=>setDraft(e.target.value)}>
+        <option value="">跟随主 Router</option>
+        {eligible.map(r=><option key={r.id} value={r.id}>固定到 {r.name} · {r.id}</option>)}
+        <option value="direct">直接建单</option>
+      </select>
+      <button className="button" disabled={busy || value===current}>保存</button>
+    </div>
+    <Notice error={error}/>
+  </form>;
+}
+
+function Sources({routers,onClose}) {
+  const feed=useResource("/api/router-sources");
+  return <Dialog title="外部来源" titleId="router-sources" onClose={onClose}>
+    <p>为已登记的 Listener 来源选择处理新请求的方式。已关联工单的答复、暂停和撤权仍直接送达。</p>
+    <p>更改来源路由会撤销该来源尚未完成的协调请求。需要继续处理时，请核对后重新投递。</p>
+    <Notice error={feed.error}/>
+    {feed.loading && <p role="status">正在读取来源…</p>}
+    {feed.data?.sources.length===0 && <p className="empty-detail">暂无来源。请先用 listener.register 登记来源、项目和允许的操作者。</p>}
+    {feed.data?.sources.map(item=><SourceRoute key={item.source+"-"+item.routerId} item={item} routers={routers} onChange={feed.reload}/>)}
+    <footer className="dialog-actions"><button className="button" onClick={onClose}>完成</button></footer>
+  </Dialog>;
+}
+
+function DispatchHistory({items,onTicket,onChange}) {
+  const [retry,setRetry]=useState(null),[busy,setBusy]=useState(false),[error,setError]=useState(null);
+  async function submit() {
+    setBusy(true);setError(null);
+    try {
+      await api("/api/dispatch/"+pathId(retry.requestId)+"/retry",{body:{}});
+      setRetry(null);onChange();
+    } catch(e) {setError(e);}
+    finally {setBusy(false);}
+  }
+  return <section className="agent-panel dispatch-history" aria-label="请求队列">
+    <h3>请求队列与记录 <span>{items.length}</span></h3>
+    {!items.length && <p className="empty-detail">这个 Router 收到的网页和外部请求会显示在这里。</p>}
     {items.map(r=><article key={r.requestId}>
-      <div className="section-heading"><strong>{r.project} · {receipts[r.status] || r.status}</strong>
-        <small>{r.pid && "PID "+r.pid+" · "}<DateLabel date={r.started}/></small></div>
+      <div className="section-heading"><strong>{r.project} · {r.source || "网页"} · {receipts[r.status] || r.status}</strong>
+        <small>{!r.routerId && "历史快速派工 · "}{r.pid && "PID "+r.pid+" · "}<DateLabel date={r.started || r.created}/></small></div>
       <p>{r.request}</p><Notice error={r.error}/>
+      {r.reply && <div className="router-reply"><strong>Router 回复</strong><SafeMarkdown>{r.reply}</SafeMarkdown></div>}
       {r.ids?.map(id=><button key={id} className="text-button" onClick={()=>onTicket(id)}>{id}</button>)}
+      {!r.source && r.routerId && ["failed","check"].includes(r.status) &&
+        <button className="button" onClick={()=>{setError(null);setRetry(r);}}>核对后重试</button>}
     </article>)}
-  </details>;
+    {retry && <Dialog title="重新提交请求" titleId="router-retry" onClose={()=>{if(!busy) setRetry(null);}}>
+      <p>{retry.request}</p><p>请先核对工单和 Router 历史，确认仍需处理此请求。</p>
+      <Notice error={error}/>
+      <footer className="dialog-actions"><button className="button" disabled={busy} onClick={()=>setRetry(null)}>取消</button>
+        <button className="button primary" disabled={busy} onClick={submit}>确认重试</button></footer>
+    </Dialog>}
+  </section>;
 }
 
 function SessionInfo({s}) {
@@ -141,7 +200,7 @@ function History({s}) {
   </section>;
 }
 
-function SessionDetail({id,autoOpen,onOpened,onChange,board,onTicket,navigate}) {
+function SessionDetail({id,main,autoOpen,onOpened,onChange,board,onTicket,navigate,queue}) {
   const path="/api/sessions/"+pathId(id);
   const detail=useResource(path,{interval:2200});
   const [terminal,setTerminal]=useState(autoOpen);
@@ -171,7 +230,7 @@ function SessionDetail({id,autoOpen,onOpened,onChange,board,onTicket,navigate}) 
   const confirm=action=>{setError(null);setRequest({action,session:s});};
   return <article className="agent-panel agent-detail">
     <header className="agent-heading">
-      <div><small>{titles[s.role]} · {s.id} · {s.project || "全部项目"}</small>
+      <div><small>{main?"主 Router":titles[s.role]} · {s.id} · {s.project || "全部项目"}</small>
         <h2>{s.name}</h2></div><Presence value={s.presence}/>
     </header>
     <p className="agent-summary">{[(!router || online) && workLabel(s),
@@ -184,7 +243,7 @@ function SessionDetail({id,autoOpen,onOpened,onChange,board,onTicket,navigate}) 
       {s.presence==="unknown" && <button className="button danger" disabled={busy} onClick={()=>confirm("release")}>核对并释放占用</button>}
       {!router && <button className="button" onClick={()=>onTicket(id)}>处理工单</button>}
     </div>
-    {router && <p className="agent-hint">在终端中直接讨论。确定要派工时，输入 <code>/osa run {s.project || "项目名"} 任务内容</code>。</p>}
+    {router && <p className="agent-hint">{main && "网页交办和未单独指定处理方式的外部新请求会在这里排队。"}在终端中直接讨论。确定要派工时，输入 <code>/osa run {s.project || "项目名"} 任务内容</code>。</p>}
     {canStart && !terminal && <p className="agent-hint">启动 Worker 会打开托管进程。若工单还未排队，请在「处理工单」中开始执行。</p>}
     {!router && offline && s.sid && !s.hasSession && <Notice>找不到原会话文件，请先核对历史。</Notice>}
     {running && <p className="agent-hint">请等当前工作结束后再退出或重启。</p>}
@@ -201,10 +260,13 @@ function SessionDetail({id,autoOpen,onOpened,onChange,board,onTicket,navigate}) 
       <button className="text-button" disabled={busy} aria-pressed={!!s.favorite}
         onClick={()=>submit(s,"favorite",{value:!s.favorite})}><Icon name="star" size={15}/>{s.favorite?"取消收藏":"收藏"}</button>
       <button className="text-button" disabled={busy} onClick={()=>confirm("rename")}>重命名</button>
-      <button className="text-button" disabled={busy} title="归档只影响列表，不停止进程或工单"
-        onClick={()=>submit(s,"archive",{value:!s.archived})}>{s.archived?"取消归档":"归档"}</button>
+      {!main && <button className="text-button" disabled={busy} title="归档只影响列表，不停止进程或工单"
+        onClick={()=>submit(s,"archive",{value:!s.archived})}>{s.archived?"取消归档":"归档"}</button>}
+      {router && !main && !s.project && !s.archived &&
+        <button className="text-button" disabled={busy} onClick={()=>confirm("makeMain")}>设为主 Router</button>}
     </div>
     {s.routerId && <p>来源 Router <button className="text-button" onClick={()=>navigate({page:"router",session:s.routerId})}>{s.routerId}</button></p>}
+    {queue}
     {router && <section className="agent-tickets"><h3>关联工单</h3>
       {!s.tickets?.length && <p className="empty-detail">本会话派出的工单会显示在这里。</p>}
       {s.tickets?.map(ticket=>{
@@ -237,13 +299,16 @@ export function AgentPage({page,selected,board,navigate,onTicket,onChange}) {
   const [project,setProject]=useState(""), [query,setQuery]=useState(""), [role,setRole]=useState("");
   const [filter,setFilter]=useState("active"), [creating,setCreating]=useState(false);
   const [autoOpen,setAutoOpen]=useState(null), [initial,setInitial]=useState(null);
-  const {sessions=[],projects=[],submissions=[],lastRouterId}=feed.data || {};
+  const [sources,setSources]=useState(false);
+  const {sessions=[],projects=[],submissions=[],mainRouterId}=feed.data || {};
   const records=sessions.filter(s=>(page==="sessions"? !role || s.role===role : s.role===page) &&
-    (!project || s.project===project) && [s.id,s.name,s.project,s.sid,s.routerId,...(s.tickets || [])].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
-  const rows=records.filter(s=>matches(s,filter)).sort((a,b)=>Number(!!b.favorite)-Number(!!a.favorite) ||
+    (!project || s.project===project || (s.role==="router" && !s.project)) &&
+    [s.id,s.name,s.project,s.sid,s.routerId,s.id===mainRouterId?"主 Router":"",...(s.tickets || [])].join(" ").toLowerCase().includes(query.trim().toLowerCase()));
+  const rows=records.filter(s=>matches(s,filter)).sort((a,b)=>Number(b.id===mainRouterId)-Number(a.id===mainRouterId) ||
+    Number(!!b.favorite)-Number(!!a.favorite) ||
     String(b.updated || "").localeCompare(String(a.updated || "")));
   // Polls may reorder the list. Never switch the terminal while the user is typing.
-  const preferred=page==="router" && rows.some(s=>s.id===lastRouterId) ? lastRouterId : rows[0]?.id;
+  const preferred=rows[0]?.id;
   const id=selected || initial || preferred;
   useEffect(()=>{if(!selected && !initial && preferred) setInitial(preferred);},[selected,initial,preferred]);
   function choose(value) {navigate({page,session:value});}
@@ -251,7 +316,10 @@ export function AgentPage({page,selected,board,navigate,onTicket,onChange}) {
   return <main className="agent-page">
     <header className="agent-title">
       <h1>{titles[page]}</h1>
-      {page==="router" && <button className="button primary" onClick={()=>setCreating(true)}><Icon name="plus"/>新建 Router</button>}
+      {page==="router" && <div className="agent-actions">
+        <button className="button" onClick={()=>setSources(true)}>外部来源</button>
+        <button className="button" onClick={()=>setCreating(true)}><Icon name="plus"/>新建 Router</button>
+      </div>}
     </header>
     <Notice error={feed.error}/>
     <div className="agent-filters">
@@ -279,22 +347,25 @@ export function AgentPage({page,selected,board,navigate,onTicket,onChange}) {
         {rows.map(s=><button key={s.id} aria-current={id===s.id?"true":undefined} onClick={()=>choose(s.id)}>
           <span className="agent-row-title">{s.favorite && <Icon name="star" size={15}/>}{s.name}</span>
           <Presence value={s.presence}/>
-          <small>{s.id} · {s.project || "全部项目"}{s.mode && " · "+(modes[s.mode] || s.mode)}</small>
+          <small>{s.id===mainRouterId && <strong className="main-router-label">默认</strong>}{s.id} · {s.project || "全部项目"}{s.mode && " · "+(modes[s.mode] || s.mode)}</small>
           <small>{workLabel(s)}{s.pending>0 && " · 待处理 "+s.pending} · <DateLabel date={s.updated}/></small>
         </button>)}
         {!rows.length && <p className="empty-detail">{feed.loading?"正在读取…":"没有匹配的记录"}</p>}
       </section>
       <div className="agent-focus">
-        {id ? <SessionDetail key={id} id={id} autoOpen={autoOpen===id} onOpened={()=>setAutoOpen(null)}
+        {id ? <SessionDetail key={id} id={id} main={id===mainRouterId} autoOpen={autoOpen===id} onOpened={()=>setAutoOpen(null)}
+          queue={page==="router" && <DispatchHistory
+            items={submissions.filter(r=>(r.routerId===id || (!r.routerId && id===mainRouterId)) && (!project || r.project===project))}
+            onTicket={onTicket} onChange={feed.reload}/>}
           onChange={()=>{feed.reload();onChange();}} board={board} onTicket={onTicket} navigate={navigate}/> :
           <section className="agent-panel agent-empty">
             <Icon name={page==="router"?"agents":"terminal"} size={34}/>
             <h2>{page==="router"?"和 Router 讨论下一项任务":"选择要查看的"+titles[page].replace("管理","")}</h2>
             <p>{page==="router"?"新建会话后可以持续讨论、派工和查看关联工单。":"试试切换筛选条件，或在看板新建工单。"}</p>
           </section>}
-        {page==="router" && <DispatchHistory items={submissions.filter(r=>!project || r.project===project)} onTicket={onTicket}/>}
       </div>
     </div>
+    {sources && <Sources routers={sessions.filter(s=>s.role==="router")} onClose={()=>setSources(false)}/>}
     {creating && <NewRouter projects={projects} project={project} onClose={()=>setCreating(false)} onCreated={id=>{
       setCreating(false);setQuery("");setProject("");setFilter("active");setAutoOpen(id);feed.reload();choose(id);
     }}/>}

@@ -7,7 +7,7 @@ import { initListener,listenerCommand,onTicketChange } from "../src/listener.mjs
 // just the ticket side of the contract. No platform, model or desktop is contacted.
 let db,api;
 const source="im", project="orders", user=process.env.OSA_USER || "default";
-const reg={source,project,spaces:["group","private"],actors:["me"],send:true,
+const reg={routerId:"direct",source,project,spaces:["group","private"],actors:["me"],send:true,
   autoRules:[{type:"ci.failed",actor:"build",actorKind:"bot",contains:"main"}]};
 const event={version:1,source,space:"group",thread:"42",eventId:"1",kind:"request",
   actor:{kind:"person",id:"me"},text:"调查订单取消"};

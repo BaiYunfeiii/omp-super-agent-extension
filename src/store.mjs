@@ -1,5 +1,6 @@
 import { Database } from "bun:sqlite";
 import {initRouters} from "./routers.mjs";
+import {assign,initQueue} from "./router-queue.mjs";
 import { existsSync, mkdirSync, readFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { randomUUID } from "node:crypto";
@@ -16,7 +17,6 @@ import {initListener,listenerCommand,onTicketChange} from "./listener.mjs";
 import {previewHandoff,handoffProof,approveHandoff,bindCandidate,finishHandoff,reconcile,checkHistory,checkCandidate,inspectUnknown} from "./recovery.mjs";
 import { alive, checkDir, dataHome, directory, identity, inside, local, now, requireThat as must, text } from "./common.mjs";
 
-const webLeaseMs=120_000;
 export function ownerPresence(o) {
   if(!o) return "offline";
   const lastSeen=Date.parse(o.seen);
@@ -24,19 +24,16 @@ export function ownerPresence(o) {
     return "unknown";
   return o.state;
 }
-const webErrors={
-  start:"无法启动 OMP Router，请核对本机 OMP 配置。",
-  timeout:"OMP Router 未能及时完成派工，请检查模型连接后重新交办。",
-  noPlan:"Router 没有提交可执行的拆单结果，请检查请求后重新交办。",
-  wake:"工单已入队，但后台派工未启动。请重新打开工作台或运行 osa dispatch。",
-};
+const wakeError="工单已入队，但后台派工未启动。请重新打开工作台或运行 osa dispatch。";
 function webId(value) {
   must(typeof value==="string" && /^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/i.test(value),
     "请提供有效的网页委托标识");
   return value.toLowerCase();
 }
 function webReceipt(row) {
-  return row ? {requestId:row.request_id,project:row.project,request:row.request,status:row.status,
+  return row ? {requestId:row.request_id,project:row.project,request:row.request,
+    status:row.status==="pending_router"?"queued":row.status==="active_router"?"routing":row.status,
+    ...(row.routerId?{routerId:row.routerId,kind:row.kind,source:row.source,reply:row.reply}:{}),
     ...(row.pid ? {pid:row.pid,started:row.started} : {}),
     ids:JSON.parse(row.ids),...(row.error ? {error:row.error} : {})} : null;
 }
@@ -72,6 +69,7 @@ export function openStore(home=dataHome()) {
   initWorkflow(db);
   initPolicy(db);
   initListener(db);
+  initQueue(db);
   const effective=t=>effectivePolicy(db,t);
   const get=id=>{
     const row=db.query("SELECT data FROM tickets WHERE id=?").get(text(id,"工单 ID"));
@@ -80,7 +78,8 @@ export function openStore(home=dataHome()) {
   };
   const all=()=>db.query("SELECT data FROM tickets ORDER BY rowid DESC").all().map(r=>JSON.parse(r.data));
   const owner=id=>db.query("SELECT * FROM owners WHERE id=?").get(id);
-  const webRows="SELECT w.*,q.pid,q.started FROM web_requests w LEFT JOIN quick_routers q USING(request_id)";
+  const webRows=`SELECT w.*,q.pid,q.started,r.routerId,r.kind,r.source,r.reply,r.runId FROM web_requests w
+    LEFT JOIN quick_routers q USING(request_id) LEFT JOIN router_requests r USING(request_id)`;
   const webRequest=id=>db.query(webRows+" WHERE request_id=?").get(id);
   const settings=name=>JSON.parse(db.query("SELECT value FROM project_settings WHERE name=?").get(name)?.value ?? "{}");
   function access(t,policy=effective(t)) {
@@ -200,56 +199,38 @@ export function openStore(home=dataHome()) {
     must(a.kind==="local" && !a.binding && a.actor==="router" && a.source==="model" && a.web,
       "仅绑定的 Router 可处理网页委托");
     const row=webRequest(webId(a.web.requestId));
-    must(row?.status==="routing" && row.token===a.web.token && row.lease_until>Date.now(),
+    must(row && !row.source && row.token===a.web.token &&
+      row.status==="active_router" && row.runId && row.runId===a.web.runId,
       "网页委托派工已变更，不能继续提交");
     return webReceipt(row);
   }
   function webDispatch(op,p,a) {
-    if(op==="web.context") return webContext(a);
     must(a.kind==="local" && !a.binding && a.source!=="model","仅本机工作台可管理网页委托");
     if(op==="web.list") return db.query(webRows+" ORDER BY w.rowid DESC").all().map(webReceipt);
-    if(op==="web.claim") {
-      const active=db.query("SELECT * FROM web_requests WHERE status='routing'").get();
-      if(active) {
-        if(active.lease_until>Date.now() && alive(active.launcher)!==false) return null;
-        db.query(`UPDATE web_requests SET status='queued',token=NULL,launcher=NULL,lease_until=NULL
-          WHERE request_id=?`).run(active.request_id);
-      }
-      const row=db.query("SELECT * FROM web_requests WHERE status='queued' ORDER BY rowid LIMIT 1").get();
-      if(!row) return null;
-      const token=randomUUID();
-      const claimed=db.query(`UPDATE web_requests SET status='routing',token=?,launcher=?,lease_until=?
-        WHERE request_id=? RETURNING *`).get(token,process.pid,Date.now()+webLeaseMs,row.request_id);
-      db.query("DELETE FROM quick_routers WHERE request_id=?").run(row.request_id);
-      return {receipt:webReceipt(claimed),token};
-    }
 
     const id=webId(p.requestId), row=webRequest(id);
     if(op==="web.get") return webReceipt(row);
     if(op==="web.wake") {
       if(row?.status!=="dispatched") return webReceipt(row);
       return webReceipt(db.query("UPDATE web_requests SET error=? WHERE request_id=? RETURNING *")
-        .get(p.ready===true?null:webErrors.wake,id));
+        .get(p.ready===true?null:wakeError,id));
     }
     if(op==="web.submit") {
       must(Object.keys(p).every(key=>["requestId","project","request"].includes(key)),"网页委托只接受标识、项目和调研请求");
       const project=text(p.project,"项目名",80), request=text(p.request,"调研请求");
       if(row) {
+        must(!row.source,"该标识已用于外部请求");
         must(row.project===project && row.request===request,"网页委托标识已用于其他内容");
         return webReceipt(row);
       }
       must(db.query("SELECT 1 FROM projects WHERE name=?").get(project),"请先登记项目 "+project);
       must(!asksToWait(request),"请求含等待条件，请在明确可以开工后再交办");
       must(!db.query("SELECT 1 FROM delegations WHERE request_id=?").get(id),"委托标识已用于其他内容");
-      return webReceipt(db.query(`INSERT INTO web_requests(request_id,project,request,status)
-        VALUES (?,?,?,'queued') RETURNING *`).get(id,project,request));
+      db.query("INSERT INTO web_requests(request_id,project,request,status) VALUES (?,?,?,'pending_router')").run(id,project,request);
+      assign(api,id,project);
+      return webReceipt(webRequest(id));
     }
-    must(op==="web.release" || op==="web.fail","未知网页派工操作");
-    if(row?.status!=="routing" || row.token!==p.token) return webReceipt(row);
-    const retry=op==="web.release";
-    const error=Object.hasOwn(webErrors,p.error) ? webErrors[p.error] : webErrors.noPlan;
-    return webReceipt(db.query(`UPDATE web_requests SET status=?,error=?,token=NULL,launcher=NULL,lease_until=NULL
-      WHERE request_id=? RETURNING *`).get(retry?"queued":"failed",retry?null:error,id));
+    throw Error("未知网页派工操作");
   }
   function queuedLaunch(t) {
     if(t.phase!=="working" || t.hold || t.question || t.handoff) return null;

@@ -37,7 +37,7 @@ beforeEach(()=>{
   store=openStore(home);
   run("project",{name:project,root});
   configure({workspace:"current",reply:"origin"});
-  listen("register",{source,project,spaces:["group"],actors:["me"],send:true,
+  listen("register",{routerId:"direct",source,project,spaces:["group"],actors:["me"],send:true,
     autoRules:[{type:"ci.failed",actorKind:"bot",actor:"build",contains:"main"}]});
 });
 afterEach(()=>{
@@ -99,7 +99,7 @@ test("M4/S5 ambiguous thread keeps both tickets unchanged until the operator ide
 
 test("M4/S8 report notices stay on the original thread; unknown delivery requires evidence",()=>{
   const {id}=listen("ingest",event);
-  listen("register",{source:"board",project,spaces:["private"],actors:["me"]});
+  listen("register",{routerId:"direct",source:"board",project,spaces:["private"],actors:["me"]});
   listen("bind",{id,source:"board",space:"private",thread:"card-1"});
   const file="findings.txt";
   writeFileSync(join(root,file),"private evidence");
@@ -197,7 +197,7 @@ test("S3 revoking a sender freezes pending work; enabling again cannot restore i
   expect(run("show",{id}).pending).toHaveLength(1);
   expect(run("show",{id}).access.commands).toHaveProperty("verify");
   for(const actor of ["replacement","me"])
-    listen("register",{source,project,spaces:["group"],actors:[actor]});
+    listen("register",{routerId:"direct",source,project,spaces:["group"],actors:[actor]});
   const t=run("show",{id});
   expect(t.phase).toBe("paused");
   expect(t.pending).toHaveLength(0);

@@ -108,5 +108,5 @@ if(action==="stop") {
   }}});
   if(["new","resume"].includes(action) && !process.env.OSA_DEMO_NO_LATEST) writeFileSync(latest,name+"\n");
   console.log("演示 "+name+" · "+home+"\n使用本地脚本模型。结束后运行 .\\demo\\start.ps1 -Action stop -Run "+name);
-  if(!quiet) await osa(action==="worker"?["worker",ticket]:["router"]);
+  if(!quiet) await osa(action==="worker"?["worker",ticket]:["router","--standalone"]);
 }

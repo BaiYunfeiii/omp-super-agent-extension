@@ -79,6 +79,13 @@
 .dispatch-history summary { cursor: pointer; }
 .dispatch-history article, .dispatch-history > p { padding: 14px 19px; border-top: 1px solid var(--subtle); overflow-wrap: anywhere; }
 .dispatch-history article > p { margin-block: 6px; white-space: pre-wrap; }
+.dispatch-history h3 { font-size: 1rem; padding: 15px 19px; }
+.dispatch-history { max-height: 28rem; overflow: auto; }
+.dispatch-history h3 span { margin-left: 6px; font-weight: 500; color: var(--muted); }
+.main-router-label { display: inline-block; color: var(--navy); margin-right: .6em; }
+.router-reply { margin-block: 10px; padding: 12px; border-radius: 6px; background: #f5f6f8; }
+.source-route { display: grid; gap: 8px; padding-block: 16px; border-top: 1px solid var(--border); overflow-wrap: anywhere; }
+.source-route select { min-width: 0; max-width: 100%; flex: 1 1 200px; }
 
 @media (max-width: 950px) {
   .primary-nav { gap: 5px; }

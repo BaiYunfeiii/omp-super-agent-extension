@@ -390,6 +390,7 @@ export function workflow(api,op,p,a,t) {
     }
     db.query("UPDATE actions SET state='running',owner=? WHERE action=?").run(a.token,job.action);
     return {action:job.action,id:t.id,goal:t.goal,mandate:t.mandate,guide:t.guide,decisions:t.decisions,
+      ...(t.externalRequest?{externalRequest:t.externalRequest}:{}),
       reason:job.detail,block:t.block,lastRelease:t.lastRelease,clarifications:t.clarifications,planApproved:!!t.planApproved,
       feedback:t.feedback,files:t.writable && api.effective(t).writable?t.files:[],policy:api.effective(t),checkpoint:t.checkpoint};
   }

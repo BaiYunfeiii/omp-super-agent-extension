@@ -1,13 +1,15 @@
 // Trusted, same-machine adapter example. The platform-specific code must verify
 // sender identity, deduplicate webhook/backfill IDs and remove its own echoes.
-// Run with Bun. No automatic network calls or external sends.
+// Run with Bun. OSA may wake a Router and call its configured model. No platform
+// messages are sent here. For a queued receipt, replay the exact event to read
+// the committed result. A split request can return multiple ticket IDs in ids.
 import {spawnSync} from "node:child_process";
 import {fileURLToPath} from "node:url";
 
 const cli=fileURLToPath(new URL("../bin/osa.mjs",import.meta.url));
 function call(op,payload) {
   const r=spawnSync(process.execPath,[cli,"listener."+op,"-"],{
-    input:JSON.stringify(payload),encoding:"utf8",windowsHide:true,timeout:15000,
+    input:JSON.stringify(payload),encoding:"utf8",windowsHide:true,timeout:60000,
   });
   if(r.error) throw r.error;
   if(r.status!==0) throw Error(r.stderr.trim() || "osa exited "+r.status);

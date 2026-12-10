@@ -110,6 +110,7 @@ export function pulseRouter(store,id,a,busy,model="") {
     const o=checked(store,id,a);
     const at=now();
     db.query("UPDATE router_runs SET busy=?,seen=?,model=? WHERE runId=?").run(+busy,at,model,o.runId);
+    if(busy || o.busy) db.query("INSERT OR REPLACE INTO router_activity VALUES(?,?)").run(o.runId,Date.now());
     if(o.busy!==+busy) db.query("UPDATE routers SET updated=? WHERE number=?").run(at,Number(id.slice(1)));
     return o.state;
   }).immediate();
@@ -145,6 +146,7 @@ export function routerOperation(store,id,binding,op,p,actor) {
 
 function finish(store,id,runId,status,evidence=null) {
   const at=now();
+  store.db.query("DELETE FROM router_activity WHERE runId=?").run(runId);
   store.db.query(`UPDATE router_runs SET state=?,ended=?,seen=?,evidence=?,token=NULL,secret=NULL,pipe=NULL
     WHERE runId=?`).run(status,at,at,evidence,runId);
   store.db.query("UPDATE routers SET updated=? WHERE number=?").run(at,Number(id.slice(1)));

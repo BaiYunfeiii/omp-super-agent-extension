@@ -6,6 +6,10 @@ import {join,resolve} from "node:path";
 import {Hono} from "hono";
 import {httpInbox} from "../src/http-inbox.mjs";
 import {openStore} from "../src/store.mjs";
+import {listRouterSources,setRouterSource} from "../src/listener.mjs";
+import {mainRouterId} from "../src/main-router.mjs";
+import {bindRouter,createRouter,reserveRouter,routerOwner} from "../src/routers.mjs";
+import {claimRequest,completeRequest} from "../src/router-queue.mjs";
 import {startWorkbench} from "../src/web-server.mjs";
 import {createWebDispatch} from "../src/web-dispatch.mjs";
 
@@ -13,7 +17,7 @@ const token=randomBytes(32).toString("base64url");
 const key={source:"im",sha256:createHash("sha256").update(token).digest("hex")};
 const event={version:1,source:"im",space:"group",thread:"case",eventId:"e1",
   actor:{kind:"person",id:"operator"},kind:"request",text:"Investigate"};
-const channel={source:"im",project:"shop",spaces:["group"],actors:["operator"]};
+const channel={routerId:"direct",source:"im",project:"shop",spaces:["group"],actors:["operator"]};
 let root,store,file,app,wakes,failWake;
 const run=(op,p={})=>store.run(op,p);
 function policy(wake,scope={scope:"project",project:"shop"}) {
@@ -49,6 +53,100 @@ beforeEach(()=>{
 afterEach(()=>{
   store.close();
   rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:100});
+});
+
+function routed(routerId="") {
+  return setRouterSource(store,{source:"im",routerId});
+}
+function claim({routerId:id,requestId}) {
+  if(!routerOwner(store,id)) {
+    const {token}=reserveRouter(store,id,{sid:null,previous:"",pipe:"fixture",secret:"test",launcher:process.pid,lease:"free"});
+    bindRouter(store,id,{token,launcher:process.pid,pid:process.pid,sid:"test-"+id,file:join(root,id),cwd:store.home});
+  }
+  const owner=routerOwner(store,id),job=claimRequest(store,id,owner);
+  expect(job?.requestId).toBe(requestId);
+  return goals=>completeRequest(store,id,owner,job,{goals,reply:"PRIVATE"});
+}
+
+test("default routing deduplicates before planning, preserves manual wake and binds every split ticket",async()=>{
+  routed();
+  const r=await send();
+  expect(r).toMatchObject({status:"queued",kind:"dispatch",routerId:mainRouterId(store)});
+  expect(await send()).toMatchObject({duplicate:true,requestId:r.requestId});
+  expect((await post({text:"changed"})).status).toBe(409);
+  expect(run("list")).toHaveLength(0);
+  const finish=claim(r);
+  expect(()=>finish(["first",""])).toThrow();
+  expect(run("list")).toHaveLength(0);
+  const {ids,wake}=finish(["first","second"]);
+  expect(wake).toBe(false);
+  expect(await send()).toMatchObject({status:"created",ids,duplicate:true});
+  expect(()=>finish(["again"])).toThrow();
+  expect(run("dispatch.jobs")).toHaveLength(0);
+  for(const id of ids) expect(store.get(id).externalRequest).toMatchObject({source:"im",request:event.text,receiptId:r.receiptId});
+  for(const id of ids) expect(run("listener.links",{id})[0]).toMatchObject({source:"im",origin:1});
+  const ambiguous={kind:"feedback",text:"more",eventId:"f"};
+  const clarify=await send(ambiguous);
+  expect(clarify).toMatchObject({kind:"clarify",candidates:ids});
+  const advise=claim(clarify);
+  expect(()=>advise(["not allowed"])).toThrow();
+  advise();
+  expect(await send(ambiguous)).toMatchObject({status:"clarify"});
+  expect(JSON.stringify(await send(ambiguous))).not.toContain("PRIVATE");
+  run("listener.resolve",{receiptId:clarify.receiptId,ignore:true,text:"PRIVATE operator note"});
+  expect(JSON.stringify(await send(ambiguous))).not.toContain("PRIVATE");
+  expect(await send({kind:"pause",eventId:"stop",id:ids[1]})).toMatchObject({status:"paused",id:ids[1]});
+  expect(run("show",{id:ids[0]}).hold).toBeNull();
+});
+
+test("source override is project-scoped, revocation fences old replies even after re-enable",async()=>{
+  run("project",{name:"other",root:join(root,"repo")});
+  const wrong=createRouter(store,{project:"other",name:"Elsewhere"});
+  expect(()=>routed(wrong.id)).toThrow();
+  const special=createRouter(store,{project:"shop",name:"Store"});
+  routed(special.id);
+  expect(listRouterSources(store)).toEqual([{source:"im",project:"shop",routerId:special.id}]);
+  const r=await send();
+  expect(r.routerId).toBe(special.id);
+  const late=claim(r);
+  const config={...channel,routerId:special.id};
+  run("listener.register",{...config,actors:["other"]});
+  expect((await post()).status).toBe(403);
+  run("listener.register",config);
+  expect(await send()).toMatchObject({status:"blocked"});
+  expect(()=>late(["late"])).toThrow();
+  const other=await send({thread:"new",eventId:"two"});
+  const changed=claim(other);
+  routed();
+  expect(()=>changed(["wrong route"])).toThrow();
+  expect(run("list")).toHaveLength(0);
+});
+
+test("pending dispatch yields to a pause, new binding or consultation without granting implicit work",async()=>{
+  routed();
+  const r=await send();
+  const late=claim(r);
+  expect(await send({eventId:"again"})).toMatchObject({kind:"clarify"});
+  const paused=await send({kind:"pause",eventId:"p"});
+  expect(paused.cancelled).toContain(r.receiptId);
+  expect(()=>late(["late"])).toThrow();
+  const next=await send({thread:"another",eventId:"new"});
+  const duplicate=claim(next);
+  const {id}=run("create",{project:"shop",goal:"existing"});
+  run("listener.bind",{source:"im",space:"group",thread:"another",id});
+  expect(()=>duplicate(["duplicate"])).toThrow();
+  // A failed in-flight write is normally settled by the extension's error handler.
+  routed("direct");
+  routed();
+  const consult={kind:"consult",eventId:"ask",thread:"another"};
+  const q=await send(consult);
+  expect(q.kind).toBe("consult");
+  const advise=claim(q);
+  expect(()=>advise(["new work"])).toThrow();
+  advise();
+  expect(await send(consult)).toMatchObject({status:"consulted",duplicate:true});
+  expect(run("show",{id}).pending).toHaveLength(0);
+  expect(run("listener.outbox",{source:"im"})).toHaveLength(0);
 });
 
 test("HTTP credentials are opt-in, revocable, source-bound and independent of browser login",async()=>{

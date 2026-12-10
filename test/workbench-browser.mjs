@@ -9,6 +9,8 @@ import {stripVTControlCharacters} from "node:util";
 import {chromium} from "playwright-core";
 import {openStore} from "../src/store.mjs";
 import {routers,routerMessages} from "../src/routers.mjs";
+import {mainRouterId} from "../src/main-router.mjs";
+import {closeRouters} from "./close-routers.mjs";
 import {startWorkbench} from "../src/web-server.mjs";
 
 const repo=resolve(import.meta.dir,"..");
@@ -81,6 +83,8 @@ const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req) {
     if(content.includes("WEB_POC_OK")) return report("PoC 验证通过");
   }
   if(last.role!=="user") return modelReply({content:"已记录"});
+  if(names.includes("osa_route") && content.includes("MAIN_CONTEXT"))
+    return modelReply({content:"MAIN_DISCUSSION_SAVED"});
   if(names.includes("osa_route") && content.includes("MANAGED_SLOW")) {
     routerWaiting=true;
     while(!routerContinue) await Bun.sleep(75);
@@ -94,6 +98,7 @@ const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req) {
   if(names.includes("osa_route") && content.includes("WEB_ACCEPTANCE")) {
     requested++;
     assert.deepEqual(names,["osa_route"]);
+    assert.ok(JSON.stringify(messages).includes("MAIN_DISCUSSION_SAVED"),"board dispatch must use the main conversation");
     return tool("osa_route","delegate",{goals:[compatibility,discussion]});
   }
   if(names.includes("osa_work") && content.includes("FOLLOW_UP_WEB")) {
@@ -272,7 +277,7 @@ async function verifyGateway(context,id,PtySession,observe) {
 
 async function verifyRouter(context,observe) {
   let gateway,page;
-  const current=()=>routers(store)[0];
+  const current=()=>routers(store).find(row=>row.name==="持续协调");
   async function open() {
     gateway=Bun.spawn([process.execPath,entry,"web","--no-open"],{cwd:root,env:process.env,stdout:"pipe",stderr:"inherit"});
     let url="";
@@ -287,6 +292,7 @@ async function verifyRouter(context,observe) {
     observe(page);
     await page.goto(url.trim());
     await click(page,"Router");
+    if(current()) await page.getByRole("button",{name:/持续协调/}).click();
   }
   async function stop() {
     if(gateway) {gateway.kill("SIGKILL");await gateway.exited;gateway=null;}
@@ -443,6 +449,29 @@ try {
   await until(()=>store.run("projects")[0].settings.permissions.write==="worktree","approved project writes saved from browser");
   await shot(page,"project-settings");
   console.log("PASS browser saves project settings");
+  await click(page,"Router");
+  const primaryRouter=()=>routers(store).find(row=>row.id===mainRouterId(store));
+  assert.equal(primaryRouter().name,"主 Router");
+  await click(page,"打开网页终端");
+  await page.getByText("可输入",{exact:true}).waitFor({timeout:45_000});
+  await page.locator(".xterm-helper-textarea").focus();
+  await page.keyboard.type("MAIN_CONTEXT");
+  await page.keyboard.press("Enter");
+  await page.locator(".xterm-rows").filter({hasText:"MAIN_DISCUSSION_SAVED"}).waitFor();
+  const mainIdentity=primaryRouter();
+  assert.ok(mainIdentity.sid && mainIdentity.pid);
+  const consoleClient=new PtySession();
+  let snapshot="";
+  const detached=consoleClient.startArgv({application:process.execPath,cwd:root,env:process.env,
+    cols:120,rows:38,timeoutMs:30000,args:[entry,"router"]},(error,data)=>{snapshot+=error || data;});
+  try {
+    await until(()=>snapshot.includes("MAIN_DISCUSSION_SAVED"),"bare osa router attaches to the main session");
+    assert.match(snapshot,/只读/);
+    assert.equal(primaryRouter().runId,mainIdentity.runId);
+  } finally {
+    consoleClient.write("\x1d");
+    assert.equal((await detached).exitCode,0);
+  }
   await click(page,"看板");
 
   page.on("request",request=>{
@@ -478,6 +507,9 @@ try {
   const primary=tickets.find(row=>row.goal===compatibility);
   const secondary=tickets.find(row=>row.goal===discussion);
   assert.ok(primary && secondary);
+  assert.equal(primaryRouter().sid,mainIdentity.sid);
+  assert.equal(primaryRouter().pid,mainIdentity.pid);
+  assert.deepEqual(primaryRouter().tickets.sort(),[primary.id,secondary.id].sort());
   console.log("PASS browser submits to real Router with tab closed");
   const delivered=await until(()=>{
     const t=store.run("show",{id:primary.id});
@@ -587,6 +619,7 @@ try {
   await ttyExit;
   await browser?.close();
   await app?.close();
+  await closeRouters(store);
   model.stop(true);
   store.close();
   await Bun.sleep(4500);

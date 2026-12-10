@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import {spawn} from "node:child_process";
 import {sessionLease} from "../src/session-lease.mjs";
+import {mainRouterId} from "../src/main-router.mjs";
 import {reserveRouter,exitRouter} from "../src/routers.mjs";
 import {existsSync} from "node:fs";
 import {join,resolve} from "node:path";
@@ -111,15 +112,14 @@ async function main() {
   try {
     if(cmd==="web") return await web(store,args);
     if(cmd==="router") {
-      if(args.length) {
-        must(args.length===1 && /^R[1-9]\d*$/.test(args[0]),"请使用 osa router 或 osa router R1");
-        return await attachConsole(store,args[0],entry);
-      }
+      must(args.length<=1 && (!args.length || args[0]==="--standalone" || /^R[1-9]\d*$/.test(args[0])),
+        "请使用 osa router、osa router R1 或 osa router --standalone");
       if(store.run("dispatch.jobs").length) {
         try { await startDispatcher(process.execPath,store.home); }
         catch { console.error("后台派工启动失败，请运行 osa dispatch 重试"); }
       }
-      return await launch(store,null);
+      if(args[0]==="--standalone") return await launch(store,null);
+      return await attachConsole(store,args[0] || mainRouterId(store),entry);
     }
     if(cmd==="hosted-worker" || cmd==="hosted-router") {
       const {OSA_PIPE:pipe,OSA_SECRET:secret,OSA_HOST_SID:sid,OSA_PREVIOUS:previous}=process.env;
@@ -155,7 +155,19 @@ async function main() {
       must(o,"没有待释放的占用");
       actor={kind:"reconciler",token:o.token,lease:lease(o.sid)};
     }
-    const result=store.run(op==="open"?"show":op==="new"?"create":op,p,actor);
+    const result=op==="listener.ingest"
+      ? await (await import("../src/http-inbox.mjs")).listenerReceiver({store})(p)
+      : store.run(op==="open"?"show":op==="new"?"create":op,p,actor);
+    if(op==="listener.ingest" && result.status==="queued" && result.routerId) {
+      const {wakeRouter}=await import("../src/web-dispatch.mjs");
+      try {await wakeRouter(store,result.routerId,entry);}
+      catch {console.error("请求已收件，Router 启动未确认，请核对原回执");}
+    }
+    if(op==="listener.ingest" && result.duplicate && result.requestId &&
+      store.run("web.get",{requestId:result.requestId})?.error && result.status==="created") {
+      const {recoverWorkers}=await import("../src/web-dispatch.mjs");
+      await recoverWorkers(store);
+    }
     if(shouldWakeDispatcher(op,result)) {
       try { await startDispatcher(process.execPath,store.home); }
       catch { console.error("后台派工启动失败，请运行 osa dispatch 重试"); }

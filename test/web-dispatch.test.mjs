@@ -7,7 +7,11 @@ import {setTimeout as sleep} from "node:timers/promises";
 import {tmpdir} from "node:os";
 import {pathToFileURL} from "node:url";
 import {openStore} from "../src/store.mjs";
-import {createGatewayDispatch,createWebDispatch} from "../src/web-dispatch.mjs";
+import {mainRouterId,makeMain} from "../src/main-router.mjs";
+import {bindRouter,createRouter,exitRouter,reserveRouter,routers} from "../src/routers.mjs";
+import {claimRequest,completeRequest,failRequest,recoverQueue,retryRequest,retireIdle,touchRouter} from "../src/router-queue.mjs";
+import {closeRouters} from "./close-routers.mjs";
+import {recoverWorkers} from "../src/web-dispatch.mjs";
 
 const repo=resolve(import.meta.dir,"..");
 const entry=join(repo,"bin","osa.mjs");
@@ -27,51 +31,131 @@ async function fixture(run) {
   }
 }
 
-test("web receipts bind the original request and atomically capture its tickets",()=>fixture(({store})=>{
-  const another=openStore(store.home);
+
+function bind(store,id) {
+  const {token,runId}=reserveRouter(store,id,{sid:null,previous:"",launcher:process.pid,lease:"free",pipe:"test",secret:"private"});
+  const actor={token,pid:process.pid,launcher:process.pid,sid:randomUUID(),cwd:store.home,file:join(store.home,id+".jsonl")};
+  bindRouter(store,id,actor);
+  return {...actor,runId};
+}
+const request=()=>({requestId:randomUUID(),project:"fixture",request:"Compare two migration options"});
+
+test("two connections share FIFO claims, capture the selected Router and commit exactly once",()=>fixture(({store})=>{
+  const other=openStore(store.home);
   try {
-    const request={requestId:randomUUID(),project:"fixture",request:"Compare two migration options"};
-    assert.throws(()=>store.run("web.submit",{...request,goals:["Direct handoff"]}),/网页委托只接受/);
-    const first=store.run("web.submit",request);
-    assert.equal(first.status,"queued");
-    assert.deepEqual(another.run("web.submit",request),first);
-    assert.throws(()=>another.run("web.submit",{...request,request:"Different"}),/其他内容/);
-    let claim=store.run("web.claim");
-    assert.equal(another.run("web.claim"),null);
-    const old={kind:"local",actor:"router",source:"model",web:{requestId:request.requestId,token:claim.token}};
-    const claimed={requestId:request.requestId,token:claim.token};
-    assert.equal(store.run("web.release",claimed).status,"queued");
-    claim=another.run("web.claim");
-    const expired={...old,web:{...old.web,token:claim.token}};
-    store.db.query("UPDATE web_requests SET lease_until=0 WHERE request_id=?").run(request.requestId);
-    claim=store.run("web.claim");
-    const actor={...old,web:{...old.web,token:claim.token}};
-    const delegation={...request,goals:["Risk comparison","Migration cost"]};
-    assert.throws(()=>store.run("delegate",delegation,old),/派工已变更/);
-    assert.throws(()=>store.run("delegate",delegation,expired),/派工已变更/);
-    assert.throws(()=>store.run("delegate",{...delegation,request:"Different"},actor),/不匹配/);
-    assert.throws(()=>store.run("delegate",delegation,{...actor,web:undefined}),/绑定的 Router/);
-    assert.deepEqual(another.run("list"),[]);
-    assert.deepEqual(store.run("delegate",delegation,actor).ids,["T1","T2"]);
-    const receipt=another.run("web.submit",request);
-    assert.deepEqual(receipt,{...request,status:"dispatched",ids:["T1","T2"]});
-    assert.deepEqual(store.run("web.list"),[receipt]);
-    assert.equal(another.run("web.claim"),null);
-    assert.deepEqual(another.run("list").map(ticket=>ticket.delegation.request),[request.request,request.request]);
-  } finally {
-    another.close();
-  }
+    const id=mainRouterId(store),a=bind(store,id);
+    const first=request(),second=request();
+    assert.throws(()=>store.run("web.submit",{...first,goals:["bypass"]}));
+    const receipt=store.run("web.submit",first);
+    assert.equal(receipt.routerId,id);
+    assert.deepEqual(other.run("web.submit",first),receipt);
+    assert.throws(()=>other.run("web.submit",{...first,request:"Changed"}));
+    store.run("web.submit",second);
+    const next=createRouter(store,{name:"Next"}).id,b=bind(store,next);
+    makeMain(store,next);
+    assert.equal(store.run("web.submit",request()).routerId,next);
+    const job=claimRequest(store,id,a);
+    assert.equal(job.requestId,first.requestId);
+    assert.equal(claimRequest(other,id,a),null);
+    assert.equal(claimRequest(other,next,b).routerId,next);
+    assert.throws(()=>completeRequest(other,id,a,{...job,token:"stale"},{goals:["x"]}));
+    assert.deepEqual(store.run("list"),[]);
+    const result=completeRequest(other,id,a,job,{goals:["Cost","Compatibility"]});
+    assert.deepEqual(result,{ids:["T1","T2"],wake:true});
+    assert.throws(()=>completeRequest(other,id,a,job,{goals:["again"]}));
+    assert.deepEqual(store.run("web.submit",first).ids,result.ids);
+    assert.deepEqual(routers(store).find(r=>r.id===id).tickets.sort(),result.ids);
+    assert.equal(claimRequest(store,id,a).requestId,second.requestId);
+    assert.ok(!JSON.stringify(store.run("web.list")).includes(job.token));
+  } finally {other.close();}
+}));
+
+test("failure requires explicit retry, a stale completion cannot consume the retry",()=>fixture(({store})=>{
+  const id=mainRouterId(store),a=bind(store,id),input=request();
+  store.run("web.submit",input);
+  const old=claimRequest(store,id,a);
+  failRequest(store,id,a,old,"未完成");
+  assert.equal(store.run("web.submit",input).status,"failed");
+  retryRequest(store,input.requestId);
+  const next=claimRequest(store,id,a);
+  failRequest(store,id,a,old,"stale");
+  assert.throws(()=>completeRequest(store,id,a,old,{goals:["old"]}));
+  completeRequest(store,id,a,next,{goals:["new"]});
+  assert.throws(()=>retryRequest(store,input.requestId));
+  assert.equal(store.run("list")[0].goal,"new");
+}));
+
+test("a missed heartbeat fences the result but lets that claim yield to the next request",()=>fixture(({store})=>{
+  const id=mainRouterId(store),a=bind(store,id),first=request(),second=request();
+  store.run("web.submit",first);
+  store.run("web.submit",second);
+  const job=claimRequest(store,id,a);
+  store.db.query("UPDATE router_runs SET seen='2000-01-01T00:00:00Z'").run();
+  assert.throws(()=>completeRequest(store,id,a,job,{goals:["late"]}));
+  failRequest(store,id,a,job,"expired");
+  assert.equal(store.run("web.get",first).status,"check");
+  store.db.query("UPDATE router_runs SET seen=?").run(new Date().toISOString());
+  assert.equal(claimRequest(store,id,a).requestId,second.requestId);
+  assert.equal(store.run("list").length,0);
+}));
+
+test("a crash after ticket commit leaves a recoverable wake without redoing the plan",()=>fixture(async({store})=>{
+  const id=mainRouterId(store),a=bind(store,id),input=request();
+  store.run("web.submit",input);
+  completeRequest(store,id,a,claimRequest(store,id,a),{goals:["one"]});
+  assert.ok(store.run("web.get",input).error);
+  await recoverWorkers(store,process.execPath,async()=>{throw Error("unavailable");});
+  assert.match(store.run("web.get",input).error,/未启动/);
+  let wakes=0;
+  await recoverWorkers(store,process.execPath,async()=>{wakes++;});
+  assert.equal(wakes,1);
+  assert.equal(store.run("web.get",input).error,undefined);
+  assert.deepEqual(store.run("web.submit",input).ids,["T1"]);
+  assert.equal(claimRequest(store,id,a),null);
+}));
+
+test("interrupted claims and old RPC outcomes require review, only untouched work migrates",()=>fixture(({store})=>{
+  const id=mainRouterId(store),a=bind(store,id),input=request();
+  store.run("web.submit",input);
+  const old=claimRequest(store,id,a);
+  exitRouter(store,id,a.token,false);
+  for(const status of ["routing","queued"]) store.db.query(
+    "INSERT INTO web_requests(request_id,project,request,status,launcher,lease_until) VALUES(?,?,?,?,?,?)"
+  ).run(randomUUID(),"fixture",status,status,2000000000,0);
+  recoverQueue(store);
+  recoverQueue(store);
+  assert.deepEqual(store.run("web.list").map(r=>r.status),["queued","check","check"]);
+  assert.throws(()=>completeRequest(store,id,a,old,{goals:["stale"]}));
+  assert.deepEqual(store.run("list"),[]);
+}));
+
+test("idle retirement respects attachment activity, queued work and the current generation",()=>fixture(({store})=>{
+  const id=mainRouterId(store),a=bind(store,id);
+  store.db.query("UPDATE router_runs SET started='2000-01-01T00:00:00Z'").run();
+  touchRouter(store,a.runId);
+  assert.equal(retireIdle(store,id,a),false);
+  store.db.query("DELETE FROM router_activity").run();
+  store.run("web.submit",request());
+  assert.equal(retireIdle(store,id,a),false);
+  const job=claimRequest(store,id,a);
+  failRequest(store,id,a,job,"failed");
+  store.db.query("UPDATE router_runs SET busy=0").run();
+  store.db.query("DELETE FROM router_activity").run();
+  assert.equal(retireIdle(store,id,a),true);
 }));
 
 function localModel(root,onRoute) {
   const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(request) {
-    const {messages,tools}=await request.json();
-    const worker=tools.some(item=>item.function.name==="osa_work");
-    if(!worker) assert.deepEqual(tools.map(item=>item.function.name),["osa_route"]);
+    const {messages,tools=[]}=await request.json();
     const last=messages.at(-1);
+    // Interactive OMP also predicts the next line in the terminal editor.
+    const prediction=JSON.stringify(last.content).includes("<composer-prediction>");
+    const worker=tools.some(item=>item.function.name==="osa_work");
+    if(!worker && !prediction) assert.deepEqual(tools.map(item=>item.function.name),["osa_route"]);
     assert.ok(!JSON.stringify(messages).includes("OSA_WEB_REQUEST_TOKEN"));
     let delta={content:"已受理"}, reason="stop";
-    if(worker && last.role==="user") {
+    if(prediction) delta={content:""};
+    else if(worker && last.role==="user") {
       delta={tool_calls:[{index:0,id:"ask-fixture",type:"function",function:{name:"osa_work",
         arguments:JSON.stringify({action:"ask",text:"Which option?"})}}]};
       reason="tool_calls";
@@ -118,36 +202,8 @@ function localModel(root,onRoute) {
   return {standalone,model};
 }
 
-test.skipIf(!existsSync(cli))("web route uses actual OMP and resumes persisted intake after controller restart",()=>fixture(async ({root,store})=>{
-  let turns=0,wakes=0;
-  const {standalone,model}=localModel(root,()=>{turns++;return ["Compatibility","Cost"];});
-  const wake=async()=>{wakes++;};
-  const params={store,command:[process.execPath,standalone],entry,wake,pollMs:30,timeoutMs:25_000};
-  const previous=createWebDispatch(params);
-  const current=createWebDispatch(params);
-  const request={requestId:randomUUID(),project:"fixture",request:"Compare two migration options"};
-  try {
-    assert.equal(previous.submit(request).status,"queued");
-    await previous.close();
-    assert.equal(current.get(request.requestId).status,"queued");
-    current.start();
-    assert.deepEqual(current.submit(request).ids,[]);
-    const until=Date.now()+27_000;
-    while(wakes===0 && Date.now()<until && current.get(request.requestId).status!=="failed") await sleep(50);
-    assert.deepEqual(current.get(request.requestId),{...request,status:"dispatched",ids:["T1","T2"]});
-    assert.equal(turns,1);
-    assert.equal(wakes,1);
-    assert.deepEqual(current.submit(request).ids,["T1","T2"]);
-  } finally {
-    await previous.close();
-    await current.close();
-    model.stop(true);
-    await sleep(800);
-  }
-}),30_000);
-
 test.skipIf(!existsSync(cli) || !existsSync(join(repo,"web-dist","index.html")))(
-  "quick Router survives Gateway SIGKILL, commits once and wakes the Worker without a browser",()=>fixture(async ({root,store})=>{
+  "main Router survives Gateway SIGKILL, commits once and wakes the Worker without a browser",()=>fixture(async ({root,store})=>{
     let turns=0,allow=false,gateway,origin,cookie;
     const {standalone,model}=localModel(root,async()=>{
       turns++;
@@ -166,7 +222,7 @@ test.skipIf(!existsSync(cli) || !existsSync(join(repo,"web-dist","index.html")))
         if(value) return value;
         await sleep(100);
       }
-      assert.fail("Quick Router timed out "+JSON.stringify(store.run("web.list")));
+      assert.fail("Main Router timed out "+JSON.stringify(store.run("web.list")));
     }
     async function call(path,body) {
       const response=await fetch(origin+path,{method:body?"POST":"GET",
@@ -223,64 +279,8 @@ test.skipIf(!existsSync(cli) || !existsSync(join(repo,"web-dist","index.html")))
     } finally {
       allow=true;
       await kill();
+      await closeRouters(store);
       model.stop(true);
       await sleep(4500); // Allow the detached dispatcher to reach its idle timeout.
     }
   }),90_000);
-
-test("an expired detached Router cannot block or submit over a replacement",()=>fixture(async ({root,store})=>{
-  const fake=join(root,"router.mjs"),first=join(root,"first"),done=join(root,"done");
-  writeFileSync(fake,`
-    import {existsSync,writeFileSync} from "node:fs";
-    const first=${JSON.stringify(first)};
-    if(!existsSync(first)) {
-      writeFileSync(first,"started");
-      const until=Date.now()+7000;
-      while(!existsSync(${JSON.stringify(done)}) && Date.now()<until) await Bun.sleep(25);
-    }
-    process.exit(7);
-  `);
-  const dispatch=createGatewayDispatch({store,command:[process.execPath,fake],entry,pollMs:30});
-  const request={requestId:randomUUID(),project:"fixture",request:"Recover a lost Router"};
-  try {
-    dispatch.submit(request);
-    const until=Date.now()+6000;
-    while(!existsSync(first) && Date.now()<until) await sleep(25);
-    assert.ok(existsSync(first));
-    const old=dispatch.get(request.requestId);
-    const {token}=store.db.query("SELECT token FROM web_requests").get();
-    store.db.exec("UPDATE web_requests SET lease_until=0");
-    while(dispatch.get(request.requestId).status!=="failed" && Date.now()<until) await sleep(25);
-    const next=dispatch.get(request.requestId);
-    assert.equal(next.status,"failed");
-    assert.ok(next.pid && next.pid!==old.pid);
-    process.kill(old.pid,0);
-    const actor={kind:"local",actor:"router",source:"model",web:{requestId:request.requestId,token}};
-    assert.throws(()=>store.run("delegate",{...request,goals:["stale"]},actor),/派工已变更/);
-    assert.deepEqual(store.run("list"),[]);
-  } finally {
-    writeFileSync(done,"exit");
-    await dispatch.close();
-    await sleep(350);
-  }
-}),12_000);
-
-test("a failed Router exposes a fixed explanation and leaves no tickets",()=>fixture(async ({root,store})=>{
-  const fake=join(root,"failed-router.mjs");
-  writeFileSync(fake,'console.error("private-provider-error-fixture"); process.exitCode=7;');
-  const dispatch=createWebDispatch({store,command:[process.execPath,fake],entry,pollMs:20,timeoutMs:5000});
-  const request={requestId:randomUUID(),project:"fixture",request:"Investigate a startup error"};
-  try {
-    dispatch.submit(request);
-    const until=Date.now()+7000;
-    while(dispatch.get(request.requestId).status!=="failed" && Date.now()<until) await sleep(30);
-    const result=dispatch.get(request.requestId);
-    assert.equal(result.status,"failed");
-    assert.match(result.error,/OMP Router/);
-    assert.doesNotMatch(JSON.stringify(result),/private-provider-error-fixture/);
-    assert.deepEqual(dispatch.submit(request),result);
-    assert.deepEqual(store.run("list"),[]);
-  } finally {
-    await dispatch.close();
-  }
-}),10_000);

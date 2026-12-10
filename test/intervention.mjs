@@ -163,7 +163,7 @@ async function exercise() {
     guidance(marker+" 本项目沿用现有间距，涉及导航改变时先问我。");
     cli("create",{project:"music",goal:"Choose layout first"});
     cli("grant",{id:"T1",path:"choice.txt"});
-    const r=await open("router");
+    const r=await open("router","--standalone");
     r.send("ROUTER_CHECK");
     await r.wait("ROUTER_CONFIRMED");
     await r.close();

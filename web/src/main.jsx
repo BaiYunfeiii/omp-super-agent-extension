@@ -15,7 +15,8 @@ const ticketStatuses = {
   open:"待派工",working:"执行中",waiting:"待答",review:"待验收",
   check:"需核对",paused:"已暂停",accepted:"已验收",stopped:"已停止",
 };
-const dispatchStatuses = {queued:"排队受理",routing:"Router 正在受理",failed:"派工未完成"};
+const dispatchStatuses = {queued:"排队受理",routing:"Router 正在受理",failed:"派工未完成",
+  check:"需要核对",clarify:"待澄清",answered:"已答复"};
 
 function ticketLabel(ticket) {
   if (ticket.presence==="unknown") return "占用需核对";
@@ -128,7 +129,7 @@ function Board({board,project,onProject,filter,onFilter,onSelect}) {
     filter==="all" ? lanes : lanes.filter(([id])=>id===filter);
   const tickets = board.tickets.filter(ticket=>!project || ticket.project===project);
   const pending = (board.submissions || []).filter(item=>!project || item.project===project)
-    .filter(item=>["queued","routing","failed"].includes(item.status) || item.error);
+    .filter(item=>["queued","routing","failed","check","clarify"].includes(item.status) || item.error);
   return <main className="board-shell">
     <div className="board-toolbar">
       <h1>工单看板</h1>
@@ -147,6 +148,9 @@ function Board({board,project,onProject,filter,onFilter,onSelect}) {
         <strong>{dispatchStatuses[item.status] || "派工提醒"}</strong>
         <span title={item.request}>{item.request}</span>
         {item.error && <span>{item.error}</span>}
+        {item.routerId && <button className="text-button" onClick={()=>routeTo({page:"router",session:item.routerId})}>
+          查看 {item.routerId}
+        </button>}
       </div>)}
     </section>}
     <div className="board" data-columns={columns.length}>
@@ -214,6 +218,7 @@ function DispatchDialog({projects,project,onClose,onQueued,onSelect}) {
   }
   return <Dialog title="新建并派工" titleId="dispatch-title" onClose={onClose}>
     {!receipt ? <form className="dispatch-form" onSubmit={submit}>
+      <p className="empty-detail">交给主 Router 按顺序处理。需要先讨论时，可以在 Router 页面打开会话。</p>
       {!projects.length && <Notice>请先在 <a href="#settings=workspace" onClick={onClose}>设置 → 工作目录</a> 登记一个项目。</Notice>}
       <label htmlFor="dispatch-project">项目</label>
       <fieldset disabled={busy || !!attempt.current}>
@@ -246,6 +251,9 @@ function DispatchDialog({projects,project,onClose,onQueued,onSelect}) {
         })}
       </div>}
       <Notice error={latest.error}/>
+      {dispatch.routerId && <button className="text-button" onClick={()=>{
+        onClose();routeTo({page:"router",session:dispatch.routerId});
+      }}>查看 {dispatch.routerId} 的请求队列</button>}
       <footer className="dialog-actions"><button type="button" className="button primary" onClick={onClose}>回到看板</button></footer>
     </section>}
   </Dialog>;

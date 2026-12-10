@@ -9,6 +9,7 @@ import {createGatewayDispatch} from "./web-dispatch.mjs";
 import {sessionList,sessionDetail,newRouter,rememberRouter,sessionAction} from "./sessions.mjs";
 import {hasTerminal,linkTerminal} from "./terminal-client.mjs";
 import {httpInbox} from "./http-inbox.mjs";
+import {listRouterSources,setRouterSource} from "./listener.mjs";
 
 const sessionLifetime=12*60*60;
 const contentPolicy=[
@@ -47,7 +48,11 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
 
   app.use("*",async(c,next)=>{
     if(c.req.header("host")!==new URL(origin).host) return error(c,"请求地址与本机工作台不匹配",403);
-    if(c.req.path==="/inbox" && c.req.method==="POST") return inbox(c);
+    if(c.req.path==="/inbox" && c.req.method==="POST") {
+      const response=await inbox(c);
+      if(response.ok) dispatch.tick();
+      return response;
+    }
     const incomingOrigin=c.req.header("origin");
     const writing=!["GET","HEAD"].includes(c.req.method);
     if((incomingOrigin && incomingOrigin!==origin) || (writing && incomingOrigin!==origin))
@@ -78,9 +83,15 @@ export async function startWorkbench({store, command, entry, assets, port=0, ope
   app.get("/api/sessions",c=>c.json({...sessionList(store),submissions:dispatch.list()}));
   app.get("/api/sessions/:id",c=>c.json(sessionDetail(store,c.req.param("id"),c.req.query("messagesBefore"))));
   app.post("/api/routers",async c=>c.json(newRouter(store,await json(c)),201));
+  app.get("/api/router-sources",c=>c.json({sources:listRouterSources(store)}));
+  app.post("/api/router-sources",async c=>c.json(setRouterSource(store,await json(c))));
   app.post("/api/sessions/:id/actions",async c=>
     c.json(await sessionAction(store,c.req.param("id"),await json(c),{entry,command})));
   app.post("/api/dispatch",async c=>c.json(dispatch.submit(await json(c)),202));
+  app.post("/api/dispatch/:id/retry",async c=>{
+    if(Object.keys(await json(c)).length) return error(c,"重试仅接受原请求编号",400);
+    return c.json(dispatch.retry(c.req.param("id")),202);
+  });
   app.get("/api/dispatch/:id",c=>{
     const found=dispatch.get(c.req.param("id"));
     return found ? c.json(found) : error(c,"找不到这次交办",404);

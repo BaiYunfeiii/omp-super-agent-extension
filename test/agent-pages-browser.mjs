@@ -27,8 +27,9 @@ try {
   }))].map(row=>JSON.stringify(row)).join("\n")+"\n");
   store.run("bind",{id},{kind:"launch-child",launcher:process.pid,pid:process.pid,token,sid,file,cwd:ticket.dir});
   store.run("exit",{id,clean:true},{...launcher,token});
-  newRouter(store,{name:"跨项目协调",project:""});
-  newRouter(store,{name:"声练计划",project:"music"});
+  const alternate=newRouter(store,{name:"跨项目协调",project:""});
+  const scoped=newRouter(store,{name:"声练计划",project:"music"});
+  store.run("listener.register",{source:"music-im",project:"music",spaces:["room"],actors:["me"]});
   app=await startWorkbench({store,assets:join(repo,"web-dist"),entry:join(repo,"bin/osa.mjs"),command:[process.execPath]});
   browser=await chromium.launchPersistentContext(join(root,"chrome"),{
     executablePath,headless:true,chromiumSandbox:true,viewport:{width:1366,height:850},
@@ -53,8 +54,32 @@ try {
   await heading("工单看板");
   assert.equal(await page.title(),"Agent 工作台");
   await click("Router");
-  await heading("声练计划");
+  await heading("主 Router");
+  assert.equal(await button("归档").count(),0);
   await checkWidth("router-overview");
+  await click("外部来源");
+  const route=page.getByLabel("music-im 的处理方式");
+  assert.equal(await route.inputValue(),"");
+  await route.selectOption(scoped.id);
+  const saved=page.waitForResponse(r=>r.url().endsWith("/api/router-sources") && r.request().method()==="POST");
+  await click("保存");
+  assert.equal((await saved).ok(),true);
+  await click("完成");
+  await click("外部来源");
+  assert.equal(await route.inputValue(),scoped.id);
+  await click("完成");
+  await page.getByRole("button",{name:/跨项目协调/}).click();
+  await click("设为主 Router");
+  await click("确认设为主 Router");
+  await button("设为主 Router").waitFor({state:"detached"});
+  await page.getByRole("button",{name:/声练计划/}).click();
+  assert.equal(await button("设为主 Router").count(),0);
+  await click("看板");
+  await click("Router");
+  await heading("跨项目协调");
+  assert.equal(store.db.query("SELECT value FROM session_preferences WHERE key='mainRouter'").get().value,alternate.id);
+  await page.getByRole("button",{name:/声练计划/}).click();
+  await heading("声练计划");
   await click("重命名");
   await page.getByLabel("会话名称",{exact:true}).fill("声练周计划");
   await click("保存名称");
@@ -100,7 +125,7 @@ try {
   assert.deepEqual(errors,[]);
   assert.equal(store.get(id).goal,"整理练习记录");
   assert.ok(!store.owner(id));
-  console.log("PASS Agent 工作台 navigation, last Router, rename, favorite, archive, search, history, ticket links and mobile width");
+  console.log("PASS main Router selection, source route, rename, favorite, archive, search, history, ticket links and mobile width");
 } catch(error) {
   for(const page of browser?.pages() || []) {
     if(!page.isClosed()) console.error(page.url().split("#")[0],(await page.locator("body").innerText()).slice(0,1200));

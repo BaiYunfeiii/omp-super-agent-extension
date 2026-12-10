@@ -4,6 +4,7 @@ import {createHash,randomUUID} from "node:crypto";
 import {now,requireThat as must,text} from "./common.mjs";
 import {resolvePolicy} from "./policy.mjs";
 import {asksToWait} from "./workflow.mjs";
+import {cancelExternal,enqueueExternal} from "./router-queue.mjs";
 
 export function initListener(db) {
   db.exec(`
@@ -47,7 +48,7 @@ function channel(db,source) {
 }
 function register(api,p) {
   const {db}=api;
-  fields(p,["source","project","spaces","actors","send","enabled","collectOnly","autoRules"]);
+  fields(p,["source","project","spaces","actors","send","enabled","collectOnly","autoRules","routerId"]);
   const source=key(p.source,"source"),project=key(p.project,"project");
   must(db.query("SELECT 1 FROM projects WHERE name=?").get(project),"请先登记项目");
   const old=db.query("SELECT 1 FROM channels WHERE source=?").get(source) && channel(db,source);
@@ -66,7 +67,21 @@ function register(api,p) {
   });
   const c={source,project,user:pref(),spaces:ids(p.spaces,"spaces"),actors:ids(p.actors,"actors"),
     send:bool(p.send),enabled:bool(p.enabled,true),collectOnly:bool(p.collectOnly),autoRules};
+  if(p.routerId!==undefined && p.routerId!=="") {
+    c.routerId=key(p.routerId,"Router");
+    if(c.routerId!=="direct") {
+      must(/^R[1-9]\d*$/.test(c.routerId),"请指定已登记的 Router");
+      const router=db.query("SELECT project FROM routers WHERE number=?").get(Number(c.routerId.slice(1)));
+      must(router && (!router.project || router.project===project),"Router 不存在或不管理该项目");
+    }
+  }
   db.query("INSERT OR REPLACE INTO channels VALUES (?,?)").run(source,JSON.stringify(c));
+  // Re-enabling a revoked source must never restore an old claim.
+  if(old) for(const {receipt,event} of pendingExternal(db,source)) {
+    if(old.routerId!==c.routerId || !c.enabled || c.collectOnly ||
+      !c.spaces.includes(event.space) || !c.actors.includes(event.actor.id))
+      cancelExternal(api,receipt,"来源或 Router 配置已变化，请核对");
+  }
   // Removing a destination revokes its old grant. Re-enabling the adapter must
   // not silently reactivate previously queued posts.
   const removedActor=old?.actors.some(id=>!c.actors.includes(id));
@@ -81,6 +96,19 @@ function register(api,p) {
     if(removedActor || !canSend(c,row.space)) db.query("UPDATE threads SET reply=0 WHERE id=?").run(row.id);
   refresh(api,source);
   return c;
+}
+
+export function listRouterSources(api) {
+  return listenerCommand(api,"listener.sources").map(({source,project,routerId=""})=>({source,project,routerId}));
+}
+export function setRouterSource(api,p) {
+  fields(p,["source","routerId"]);
+  must(typeof p.routerId==="string","请指定路由方式");
+  return api.db.transaction(()=>{
+    const {user,...config}=channel(api.db,p.source);
+    const {source,project,routerId=""}=register(api,{...config,routerId:p.routerId});
+    return {source,project,routerId};
+  }).immediate();
 }
 
 const canSend=(c,space)=>c.enabled && !c.collectOnly && c.send && c.spaces.includes(space);
@@ -117,10 +145,11 @@ function normalize(c,p) {
   const to=address(c,p);
   fields(p.actor,["id","kind"]);
   must(["person","bot","system"].includes(p.actor.kind),"未知操作者类别");
-  must(["request","feedback","answer","restrict","event","pause","clue"].includes(p.kind),"未知事件 kind");
+  must(["request","consult","feedback","answer","restrict","event","pause","clue"].includes(p.kind),"未知事件 kind");
   const e={...p,...to,eventId:key(p.eventId,"eventId"),actor:{id:key(p.actor.id,"actor.id"),kind:p.actor.kind}};
   if(p.kind==="event") e.type=key(p.type,"type");
-  if(p.text!==undefined || ["request","feedback","answer","clue"].includes(p.kind)) text(p.text,"text");
+  if(p.text!==undefined || ["request","consult","feedback","answer","clue"].includes(p.kind)) text(p.text,"text");
+  if(p.kind==="consult") must(!p.restrict && !p.id && !p.clarify,"咨询不能附带工单操作");
   if(p.kind==="answer") e.question=key(p.question,"question");
   if(p.kind==="clue") e.block=key(p.block,"block");
   else must(p.block===undefined,"只有 clue 可以指定 block");
@@ -189,7 +218,12 @@ function deliver(api,e,id,operator,textOverride) {
     return {status:"blocked",id,restricted:restrict,reason:String(error.message).slice(0,400)};
   }
 }
-function route(api,c,e) {
+function pendingExternal(db,source) {
+  return db.query(`SELECT receipt,payload FROM inbound WHERE source=? AND json_extract(result,'$.status')='queued'`)
+    .all(source).map(row=>({receipt:row.receipt,event:JSON.parse(row.payload)}));
+}
+
+function route(api,c,e,receiptId) {
   const candidates=related(api.db,e);
   const allowed=e.actor.kind==="person" && c.actors.includes(e.actor.id);
   if(c.collectOnly) return {status:"collected"};
@@ -207,12 +241,89 @@ function route(api,c,e) {
     return {...createFrom(api,c,e,e.text || e.type,true),mode,rule};
   }
   if(!allowed) return {status:"unauthorized"};
-  if(e.id && !candidates.includes(e.id)) return {status:"clarify",candidates};
-  if(e.clarify || (!e.id && candidates.length>1)) return {status:"clarify",candidates};
+  const direct=c.routerId==="direct";
+  const queue=kind=>{
+    const target=enqueueExternal(api,{receiptId,routerId:c.routerId,project:c.project,
+      request:e.text || e.kind,kind,source:c.source});
+    return {status:"queued",kind,...target,...(kind==="clarify"?{candidates}:{})};
+  };
+  const clarify=()=>direct ? {status:"clarify",candidates} : queue("clarify");
+  if(e.kind==="consult") {
+    must(!direct,"该来源未启用 Router 咨询");
+    return queue("consult");
+  }
+  const outstanding=direct ? [] : pendingExternal(api.db,c.source).filter(({event})=>
+    event.space===e.space && event.thread===e.thread && event.kind==="request");
+  // Pause or withdrawal can arrive before the Router has created any ticket.
+  // Fence that claim now so a delayed model response cannot start work.
+  if(e.kind==="pause" || e.restrict || e.kind==="restrict" || e.hold || asksToWait(e.text)) {
+    for(const {receipt} of outstanding) cancelExternal(api,receipt,"同话题收到暂停或限制，请先核对");
+    if(!candidates.length && outstanding.length)
+      return {status:"clarify",candidates,cancelled:outstanding.map(row=>row.receipt)};
+  }
+  if(e.id && !candidates.includes(e.id)) return clarify();
+  if(e.clarify || (!e.id && candidates.length>1)) return clarify();
   const id=e.id ?? candidates[0];
   if(id) return deliver(api,e,id);
-  if(e.kind==="request" && !e.restrict && !asksToWait(e.text)) return createFrom(api,c,e,e.text,true);
-  return {status:"clarify",candidates};
+  if(e.kind==="request" && !e.restrict && !asksToWait(e.text) && !outstanding.length)
+    return direct ? createFrom(api,c,e,e.text,true) : queue("dispatch");
+  return clarify();
+}
+
+function externalReceipt(api,job) {
+  const row=api.db.query("SELECT source,payload,result FROM inbound WHERE receipt=?").get(job.receiptId);
+  must(row && row.source===job.source,"来源回执不匹配");
+  const result=JSON.parse(row.result);
+  must(result.requestId===job.requestId && result.routerId===job.routerId && result.kind===job.kind,"Router 请求已变化");
+  return {event:JSON.parse(row.payload),result};
+}
+
+// The caller owns the same write transaction as the queue claim or completion.
+export function validateExternal(api,job) {
+  const {event:e,result}=externalReceipt(api,job),c=channel(api.db,job.source);
+  must(result.status==="queued" && !c.collectOnly && c.project===job.project &&
+    (!c.routerId || c.routerId===job.routerId) && e.actor.kind==="person" && c.actors.includes(e.actor.id),
+    "来源、项目或操作者已变化");
+  const to=address(c,e);
+  if(job.kind==="dispatch") must(e.kind==="request" && !e.id && !e.clarify && !e.restrict &&
+    !asksToWait(e.text) && !related(api.db,to).length,"话题归属或等待条件需核对");
+  return {c,e,result};
+}
+
+function saveResult(api,receiptId,result) {
+  api.db.query("UPDATE inbound SET result=? WHERE receipt=?").run(JSON.stringify(result),receiptId);
+}
+
+export function failExternal(api,job) {
+  const {result}=externalReceipt(api,job);
+  // Keep model replies, errors and shared conversation context local.
+  if(result.status==="queued") saveResult(api,job.receiptId,{...result,status:"blocked"});
+}
+
+export function finishExternal(api,job,{goals}) {
+  const {c,e,result}=validateExternal(api,job);
+  if(job.kind!=="dispatch") {
+    must(!goals?.length,"咨询和澄清不能派工");
+    saveResult(api,job.receiptId,{...result,status:job.kind==="consult"?"consulted":"clarify"});
+    return {ids:[],wake:false};
+  }
+  must(Array.isArray(goals) && goals.length>0,"需要工单目标");
+  must(goals.length===1 || resolvePolicy(api.db,c).values.split==="independent","项目要求合并为一张工单");
+  let wake=false;
+  const ids=goals.map(goal=>{
+    const {id,status}=createFrom(api,c,e,text(goal,"工单目标"),true);
+    const ticket=api.get(id);
+    ticket.externalRequest={source:c.source,eventId:e.eventId,receiptId:job.receiptId,request:e.text};
+    api.save(ticket,"listener.planned",{receiptId:job.receiptId,routerId:job.routerId});
+    if(status==="created" && api.effective(ticket).wake==="explicit") {
+      api.db.query("UPDATE actions SET detail=json_set(detail,'$.listenerWake',?) WHERE id=? AND state='queued'")
+        .run(job.receiptId,id);
+      wake=true;
+    }
+    return id;
+  });
+  saveResult(api,job.receiptId,{...result,status:"created",ids,...(ids.length===1?{id:ids[0]}:{})});
+  return {ids,wake};
 }
 
 function ingest(api,p) {
@@ -220,12 +331,14 @@ function ingest(api,p) {
   const old=db.query("SELECT * FROM inbound WHERE source=? AND space=? AND event=?")
     .get(c.source,e.space,e.eventId);
   if(old) {
+    if(e.kind!=="event" && !c.collectOnly && (e.actor.kind!=="person" || !c.actors.includes(e.actor.id)))
+      return {status:"unauthorized"};
     if(old.payload!==payload) throw Object.assign(Error("相同事件 ID 内容冲突，请核对来源"),
       {code:"OSA_EVENT_CONFLICT"});
     const {wakeCandidate,...prior}=JSON.parse(old.result);
     return {...prior,receiptId:old.receipt,duplicate:true};
   }
-  const receiptId=randomUUID(),result=route(api,c,e);
+  const receiptId=randomUUID(),result=route(api,c,e,receiptId);
   if(["created","answered"].includes(result.status) && !e.restrict && e.kind!=="event") {
     const ticket=api.get(result.id);
     if(!ticket.hold && !ticket.block && api.effective(ticket).wake==="explicit")
@@ -240,7 +353,9 @@ function resolveEvent(api,p) {
   const row=db.query("SELECT * FROM inbound WHERE receipt=?").get(key(p.receiptId,"receiptId"));
   must(row,"找不到收据");
   const c=channel(db,row.source),e=JSON.parse(row.payload),prior=JSON.parse(row.result);
-  must(["clarify","observed","collected","context","ignored","blocked"].includes(prior.status) && !prior.resolved,"该事件已处理");
+  if(prior.status==="queued" && prior.kind==="clarify")
+    cancelExternal(api,row.receipt,"已由本机操作者处理");
+  else must(["clarify","observed","collected","context","ignored","blocked"].includes(prior.status) && !prior.resolved,"该事件已处理");
   must(+bool(p.ignore) + +bool(p.create) + +(p.id!==undefined)===1,"选择 ignore、create 或 id");
   const note=text(p.text,"本机澄清或忽略理由");
   let result;

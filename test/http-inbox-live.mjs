@@ -1,23 +1,36 @@
 // Real osa web, detached dispatcher, RPC OMP, SQLite and a loopback model.
 import assert from "node:assert/strict";
 import {createHash,randomBytes} from "node:crypto";
-import {mkdirSync,mkdtempSync,rmSync,writeFileSync} from "node:fs";
+import {mkdirSync,mkdtempSync,readFileSync,rmSync,writeFileSync} from "node:fs";
 import {tmpdir} from "node:os";
 import {basename,dirname,join,resolve} from "node:path";
 import {pathToFileURL} from "node:url";
 import {openStore} from "../src/store.mjs";
+import {mainRouterId} from "../src/main-router.mjs";
+import {createRouter,routerSession} from "../src/routers.mjs";
+import {setRouterSource} from "../src/listener.mjs";
+import {closeRouters} from "./close-routers.mjs";
 
 const repo=resolve(import.meta.dir,".."),base=resolve(tmpdir()),root=mkdtempSync(join(base,"osa-http-live-"));
 const cli=join(repo,".runtime/node_modules/@oh-my-pi/pi-coding-agent/dist/cli.js");
 const home=join(root,"state"),profile=join(root,"profile"),project=join(root,"project"),wrapper=join(root,"omp.mjs");
 const token=randomBytes(32).toString("base64url"),store=openStore(home);
 const json=(file,obj)=>writeFileSync(file,JSON.stringify(obj));
-let gateway,origin,cookie,requests=0,allowAsk=false;
+let gateway,origin,cookie,requests=0,allowAsk=false,routes=0;
 const model=Bun.serve({hostname:"127.0.0.1",port:0,async fetch(req){
-  const {messages}=await req.json(),last=messages.at(-1),content=JSON.stringify(last.content);
+  const {messages,tools}=await req.json(),last=messages.at(-1),content=JSON.stringify(last.content);
   assert.ok(!JSON.stringify(messages).includes(token));
   let delta={content:"Recorded"},finish="stop";
-  if(last.role==="user" && content.includes("OSA_WORK ") && content.includes("HTTP_FIXTURE")) {
+  if(tools?.some(tool=>tool.function?.name==="osa_route") && last.role==="user") {
+    routes++;
+    assert.equal(messages.filter(m=>m.role==="user").length,1);
+    const args=content.includes("CONSULT_FIXTURE")
+      ? {action:"reply",text:"LOCAL_ONLY_REPLY"}
+      : {action:"delegate",text:JSON.stringify({goals:["Investigate HTTP_FIXTURE"]})};
+    delta={tool_calls:[{index:0,id:"route_"+routes,type:"function",
+      function:{name:"osa_route",arguments:JSON.stringify(args)}}]};
+    finish="tool_calls";
+  } else if(last.role==="user" && content.includes("OSA_WORK ") && content.includes("HTTP_FIXTURE")) {
     requests++;
     const answered=content.includes("ANSWER_FIXTURE");
     if(!answered) while(!allowAsk) await Bun.sleep(50);
@@ -41,14 +54,29 @@ async function until(check,label) {
     if(value) return value;
     await Bun.sleep(100);
   }
-  throw Error(label+" timed out · "+JSON.stringify(store.run("list").map(t=>[t.phase,t.reason,t.presence])));
+  throw Error(label+" timed out · "+JSON.stringify(store.run("list").map(t=>[t.phase,t.reason,t.presence]))+
+    JSON.stringify(store.run("listener.events",{source:"im"}).map(r=>[r.status,r.kind])));
 }
-async function start() {
+function environment() {
   const env=Object.fromEntries(Object.entries(process.env).filter(([key])=>
     /^(path|pathext|systemroot|systemdrive|windir|comspec)$/i.test(key)));
   Object.assign(env,{HOME:root,USERPROFILE:root,APPDATA:root,LOCALAPPDATA:root,TEMP:root,TMP:root,
     PI_CODING_AGENT_DIR:profile,OMP_DAEMON_DIR:join(root,"daemon"),OMP_DAEMON_IDLE_EXIT_GRACE_MS:"250",
     OSA_HOME:home,OSA_OMP_CLI:wrapper,PI_NOTIFICATIONS:"off"});
+  return env;
+}
+async function viaExample(patch={}) {
+  const child=Bun.spawn([process.execPath,join(repo,"examples/listener.mjs"),"ingest"],{
+    cwd:root,env:environment(),stdin:"pipe",stdout:"pipe",stderr:"inherit",windowsHide:true});
+  child.stdin.write(JSON.stringify({version:1,source:"im",space:"group",thread:"cli",eventId:"cli",
+    actor:{kind:"person",id:"operator"},kind:"request",text:"HTTP_FIXTURE",...patch}));
+  await child.stdin.end();
+  const body=await new Response(child.stdout).text();
+  assert.equal(await child.exited,0);
+  return JSON.parse(body);
+}
+async function start() {
+  const env=environment();
   gateway=Bun.spawn([process.execPath,join(repo,"bin/osa.mjs"),"web","--no-open"],
     {cwd:root,env,stdout:"pipe",stderr:"inherit",windowsHide:true});
   const reader=gateway.stdout.getReader();
@@ -108,7 +136,16 @@ try {
   store.run("listener.register",{source:"im",project:"shop",spaces:["group"],actors:["operator"]});
   json(join(home,"http-inbox.json"),[{source:"im",sha256:createHash("sha256").update(token).digest("hex")}]);
   await start();
+  const queued=await post(),main=mainRouterId(store);
+  assert.equal(queued.status,"queued");
+  assert.equal(queued.routerId,main);
+  assert.equal((await post()).receiptId,queued.receiptId);
+  await until(()=>store.run("listener.events",{source:"im"})[0]?.status==="created","Router dispatch");
   const {id,receiptId}=await post(),ticket=()=>store.run("show",{id});
+  assert.equal(receiptId,queued.receiptId);
+  assert.equal((await manage(id)).routerId,main);
+  const router=await manage(main);
+  assert.ok(router.tickets.includes(id));
   await until(()=>requests===1 && ticket().presence==="online","first OMP claim");
   const {owner,session}=ticket();
   gateway.kill("SIGKILL");await gateway.exited;
@@ -117,6 +154,15 @@ try {
   await until(()=>ticket().question && ticket().presence==="offline","question while Gateway is down");
   await start();
   assert.equal((await post()).receiptId,receiptId);
+  const consult={kind:"consult",eventId:"consult",text:"CONSULT_FIXTURE"};
+  assert.equal((await post(consult)).routerId,main);
+  await until(()=>store.run("listener.events",{source:"im"}).some(r=>r.status==="consulted"),"Router consult");
+  assert.ok(!JSON.stringify(await post(consult)).includes("LOCAL_ONLY_REPLY"));
+  assert.equal(store.run("list").length,1);
+  assert.equal((await manage(main)).sid,router.sid);
+  const transcript=readFileSync(routerSession(store,main).file,"utf8");
+  assert.doesNotMatch(transcript,/CONSULT_FIXTURE|LOCAL_ONLY_REPLY|HTTP_FIXTURE/);
+  console.log("PASS main Router receives HTTP dispatch and isolated consultation, with local-only reply");
   const answer={kind:"answer",question:ticket().question.id,text:"ANSWER_FIXTURE",eventId:"answer"};
   assert.equal((await post(answer)).status,"answered");
   assert.equal((await post(answer)).duplicate,true);
@@ -125,6 +171,7 @@ try {
   assert.equal(ticket().assignments.length,2);
   assert.equal(ticket().pending.length,0);
   assert.equal(requests,2);
+  assert.equal(routes,2);
   console.log("PASS HTTP explicit request, RPC progress after Gateway SIGKILL, deduplicated answer and same-session delivery");
   const previous=await manage(id);
   assert.equal(previous.runs.length,2);
@@ -168,10 +215,29 @@ try {
   writeFileSync(history.file,JSON.stringify({type:"session",id:history.id,cwd:project,changed:true})+"\n");
   assert.throws(()=>checkHistory(store.get(fresh.id)),/损坏/);
   console.log("PASS first launch and same-ID recovery before any conversation");
+  gateway.kill("SIGKILL");await gateway.exited;
+  const special=createRouter(store,{project:"shop",name:"CLI coordination"});
+  setRouterSource(store,{source:"im",routerId:special.id});
+  const initial=await viaExample();
+  assert.equal(initial.status,"queued");
+  assert.equal(initial.routerId,special.id);
+  await until(()=>store.run("listener.events",{source:"im"}).find(r=>r.receiptId===initial.receiptId)?.id,"CLI route");
+  const replay=await viaExample();
+  assert.ok(replay.duplicate && replay.receiptId===initial.receiptId);
+  const cliTicket=()=>store.run("show",{id:replay.id});
+  await until(()=>cliTicket().question && cliTicket().presence==="offline","CLI Worker asks");
+  const cliAnswer={kind:"answer",question:cliTicket().question.id,text:"ANSWER_FIXTURE",eventId:"cli-answer"};
+  assert.equal((await viaExample(cliAnswer)).status,"answered");
+  assert.ok((await viaExample(cliAnswer)).duplicate);
+  await until(()=>cliTicket().delivery && cliTicket().presence==="offline","CLI answer wakes original Worker");
+  assert.equal(routes,3);
+  assert.equal(requests,4);
+  console.log("PASS example CLI without Gateway, dedicated source Router, same receipt and direct answer wake");
 } finally {
   allowAsk=true;
   if(gateway?.exitCode===null && !gateway.signalCode) gateway.kill();
   await gateway?.exited;
+  await closeRouters(store);
   model.stop(true);store.close();
   await Bun.sleep(4500); // detached dispatchers close after their idle timeout
   assert.equal(dirname(root),base);assert.ok(basename(root).startsWith("osa-http-live-"));
