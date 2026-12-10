@@ -34,10 +34,11 @@
 
 | 编号 | 优先级 | 交付 | 验收与证据 |
 | --- | --- | --- | --- |
+| B024 | 待定 | 主干 · 默认主 Router | [浏览器](../test/workbench-browser.mjs)验证网页和 CLI 共享主会话。[收件验收](../test/http-inbox-live.mjs)验证来源选路、独立模型输入、直接答复及离线唤醒。[迁移说明](workbench.md#本机-http-收件) |
 | B020 | 待定 | 主干 · Agent 工作台统一会话管理 | [界面验收](../test/agent-pages-browser.mjs)覆盖搜索、命名、收藏、归档、历史和移动布局 |
 | B021 | 待定 | 主干 · 持久交互 Router | [浏览器验收](../test/workbench-browser.mjs)覆盖断线接回、恢复历史和关联派工 |
 | B022 | 待定 | 主干 · Worker 管理 | [进程验收](../test/http-inbox-live.mjs)覆盖启动、退出、重启、空会话恢复和拒绝过期控制 |
-| B023 | 待定 | 主干 · 快速派工独立运行 | [强杀测试](../test/web-dispatch.test.mjs)覆盖继续拆单、回执去重和唤醒 |
+| B023 | 待定 | 主干 · 快速派工独立运行 | B024 已改由持久 Router 处理。[强杀测试](../test/web-dispatch.test.mjs)继续覆盖拆单、回执去重和唤醒 |
 | B019 | 待定 | 主干 · 本机 Gateway | [浏览器验收](../test/workbench-browser.mjs)验证强杀后接回同一进程、会话和画面，以及网页与本机交接输入。[HTTP 验收](../test/http-inbox-live.mjs)验证后台离线进展、去重和答复唤醒。[使用与限制](workbench.md) |
 | B009 | P1 | 主干 · 本机 Kanban 工作台 | [浏览器验收](../test/workbench-browser.mjs)覆盖真实 OMP 派工、重复请求、关闭浏览器页面后交付、回到原生会话追问、网页答复和验收、设置保存及权限收紧。 [工作台](workbench.md) |
 | B018 | P1 | 主干 · 项目权限与同单 PoC | [Windows 验收脚本](../test/dispatch-terminal.mjs)的 `--poc` 模式验证读授权资料和本单附件，在工单 worktree 写 PoC、执行具名验证并回同一会话追问。[权限测试](../test/worker-access.test.mjs)和[命令测试](../test/validation-command.test.mjs)覆盖撤权、跨单拒绝和运行中收紧。 |

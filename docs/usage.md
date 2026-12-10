@@ -9,14 +9,14 @@
 按[运行环境](runtime.md)准备 Bun 和 OMP。在源码仓库运行 `npm.cmd ci` 和 `npm.cmd run web:build`，再运行 `.\scripts\osa.ps1 web`。若希望手动打开，运行 `.\scripts\osa.ps1 web --no-open` 后使用终端显示的一次性本机链接。
 
 1. 在「设置」选择项目，查看项目权限、工作目录和派工规则。首次使用可在「工作目录」登记项目名称和本机绝对目录。
-2. 目标明确时，在看板点击「新建并派工」，选择项目并填写目标和验收条件。需要先讨论时，在「Router」新建长期会话，选择单个项目或全部项目。在终端中讨论，确定后输入 `/osa run music 调研同步方案`，将 music 换成已登记的项目名。关联工单会出现在 Router 详情。
+2. 目标明确时，在看板点击「新建并派工」，选择项目并填写目标和验收条件。需要先讨论时，打开「Router」里的主 Router。确定后输入 `/osa run music 调研同步方案`，将 music 换成已登记的项目名。两种入口共用主会话。关联工单会出现在 Router 详情。
 3. 打开「待我处理」中的工单，答复当前问题、要求返工或验收当前交付。
 4. 有原会话后，先点「打开网页终端」。首次打开会按原 ID 恢复。已经托管时直接接回当前画面。后台 RPC 或单独打开的原生窗口仍占用时，等它退出再打开。
 5. 要从本机接入已托管的终端，点「打开原生 OMP」或运行 `osa worker T1`。第一个连接可以输入，其他连接只读。先释放，再在另一端申请。网页有对应按钮，本机用 Ctrl+G。网页「断开终端」和本机 Ctrl+] 都保留进程。要结束托管，在可输入端执行 `/quit`。直接用本机命令打开离线会话仍沿用独立原生窗口。
 
 页面关闭后，托管会话继续运行。工作台终端可用 Ctrl+C 关闭。重新启动时使用新的登录链接。看板只监听本机回环地址，项目设置和权限与终端共用同一个状态目录。[会话管理和异常恢复](workbench.md)
 
-在「Router」记下编号后，可用 `osa router R1` 从本机接入或恢复。无参数的 `osa router` 保留原有独立窗口用法。需要网页和本机共用时，从工作台新建 Router。已有独立 Router 和普通 OMP 私人会话不会自动导入。
+`osa router` 直接接入或恢复主 Router，`osa router R2` 指定其他 Router。旧版独立窗口改用 `osa router --standalone`，适合依赖原有完整本机管理命令的脚本。受管 Router 限制可用操作，项目授权和设置在工作台或本机 CLI 中管理。已有独立 Router 和普通 OMP 私人会话不会自动导入。
 
 ## 启动
 
@@ -39,7 +39,7 @@ $osa = (Resolve-Path .\scripts\osa.ps1).Path
 
 ## 自动派工调研
 
-启动专用 Router 后输入：
+启动主 Router 或专属 Router 后输入
 
 ```text
 /osa run music 调研现有导出模块。分别给出兼容性和迁移成本两项可以独立使用的结论。
@@ -54,6 +54,8 @@ $osa = (Resolve-Path .\scripts\osa.ps1).Path
 后台派工日志在状态目录的 `dispatch.log`。重新打开专用 Router 会处理尚未领取的委托，也可用 `& $osa dispatch` 在前台重试调度。明确人工暂停的工单仍需放行。启动失败后先看 `/osa show T1` 的原因，修复后用 `/osa run T1` 重试；占用不明时先核对会话和进程。
 
 ## 项目权限和 PoC
+
+下文完整的 `/osa` 管理命令适用于 `osa router --standalone`。默认主 Router 和受管专属 Router 支持协调、查询和常用工单操作。授权、采用权限、管理附件、核对异常等请使用工作台对应操作、独立窗口或本机 CLI。例如在 PowerShell 中运行 `& $osa grant T1 src/layout.txt`。
 
 项目设置接受 `permissions.write`、`permissions.readRoots` 和 `permissions.commands`。例如在 PowerShell 7 中给已登记的 `music` 项目添加权限。将示例资料目录换成你的实际目录。
 
@@ -87,7 +89,7 @@ $bun = (Resolve-Path .\.runtime\node_modules\bun\bin\bun.exe).Path
 
 ## 一张工单的操作
 
-| 想做什么 | 在 Router 输入 | 说明 |
+| 想做什么 | 在独立 Router 输入 | 说明 |
 | --- | --- | --- |
 | 登记工作 | `/osa new music 调查布局，先给预览` | 默认只读，保存原话。也可以请 Router 模型为明确请求建单 |
 | 查状态 | `/osa list`、`/osa show T1` | 编号以实际返回为准。区分工单阶段、会话占用和下一步 |
@@ -146,6 +148,8 @@ $p | ConvertTo-Json -Depth 8 -Compress | & $osa policy.apply -
 更具体层的文字整段替换继承内容。将字段设为 `null` 可恢复继承，设为空字符串可屏蔽外层例外并恢复谨慎默认。按同样步骤重新预览再提交。仅本单适用时用 `scope='ticket'` 和实际 `id`。新一轮会读取最新有效值，历史消息保留。模型不会自动学习或保存长期免问权限。
 
 ### 给 Listener 开发者
+
+新请求默认由主 Router 异步处理。已有适配器升级前请核对[路由、模型调用和回执变化](workbench.md#本机-http-收件)。明确答复、暂停和收紧权限仍走工单操作。
 
 获准且已定位目标的个人事件可以提交 `kind:"pause"`、`kind:"answer", hold:true` 或 `kind:"clue", block:"B12"`。沿用[消息契约](releases/m4/listener.md)的来源、空间、线程、事件、身份及问题编号等字段。选择过期时仍处理独立的暂停意图，回执中的 hold 给出等待编号。外部事件不能放行 H。明确的撤权可另带 `restrict:true`。适配器应显式传递这些意图，不依赖文本匹配。
 
